@@ -55,8 +55,16 @@ struct QueueHeader {
     _pad: u32,
 }
 
+struct ReferenceEnvironment {
+    env_ground: vec4<f32>,
+    env_sky: vec4<f32>,
+    miss_ground: vec4<f32>,
+    miss_sky: vec4<f32>,
+}
+
 // Bind Group 3: Accum/Output (HDR accum buffer or storage texture)
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(1) @binding(21) var<uniform> reference_environment: ReferenceEnvironment;
 @group(2) @binding(0) var<storage, read_write> scatter_queue_header: QueueHeader;
 @group(2) @binding(1) var<storage, read_write> scatter_queue: array<ScatterRay>;
 @group(2) @binding(2) var<storage, read_write> ray_queue_header: QueueHeader;
@@ -64,6 +72,10 @@ struct QueueHeader {
 @group(2) @binding(4) var<storage, read_write> miss_queue_header: QueueHeader;
 @group(2) @binding(5) var<storage, read_write> miss_queue: array<Ray>;
 @group(3) @binding(0) var<storage, read_write> accum_hdr: array<vec4<f32>>;
+
+fn environment_escape_weight(depth: u32, pdf: f32) -> f32 {
+    return select(0.0, 1.0, depth == 0u || pdf == 0.0);
+}
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -113,12 +125,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         
         let miss_ray = miss_queue[miss_idx];
         
-        // Compute background color (simple sky gradient)
+        // Compute background color from ReferenceSceneDesc.
         let sky_t = 0.5 * (miss_ray.d.y + 1.0);
-        let sky_color = mix(vec3<f32>(0.6, 0.7, 0.9), vec3<f32>(0.1, 0.2, 0.5), sky_t);
+        let backdrop = mix(reference_environment.miss_ground.rgb, reference_environment.miss_sky.rgb, sky_t);
+        let environment = mix(reference_environment.env_ground.rgb, reference_environment.env_sky.rgb, sky_t);
+        let sky_color = select(environment, backdrop, miss_ray.depth == 0u);
         
         // Apply throughput and accumulate to pixel
-        let contrib = miss_ray.throughput * sky_color;
+        let contrib = miss_ray.throughput * sky_color * environment_escape_weight(miss_ray.depth, miss_ray.pdf);
         let pixel_idx = miss_ray.pixel;
         accum_hdr[pixel_idx] = accum_hdr[pixel_idx] + vec4<f32>(contrib, 0.0);
     }

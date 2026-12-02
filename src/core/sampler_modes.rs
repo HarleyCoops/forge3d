@@ -4,7 +4,7 @@
 //! of address modes, filters, and mipmap filters.
 
 use super::error::{RenderError, RenderResult};
-use super::gpu::ctx;
+use super::gpu::try_ctx;
 use std::collections::HashMap;
 
 /// Address mode options for texture sampling
@@ -88,6 +88,8 @@ pub struct SamplerConfig {
     pub lod_min: f32,
     /// Maximum LOD level
     pub lod_max: f32,
+    /// Anisotropic filtering level (1 = disabled, 2-16 = enabled)
+    pub anisotropy_clamp: u16,
 }
 
 impl SamplerConfig {
@@ -107,6 +109,7 @@ impl SamplerConfig {
             mipmap_filter,
             lod_min: 0.0,
             lod_max: f32::MAX,
+            anisotropy_clamp: 1,
         }
     }
 
@@ -128,6 +131,7 @@ impl SamplerConfig {
             mipmap_filter,
             lod_min: 0.0,
             lod_max: f32::MAX,
+            anisotropy_clamp: 1,
         }
     }
 
@@ -151,15 +155,21 @@ impl SamplerConfig {
             lod_min_clamp: self.lod_min,
             lod_max_clamp: self.lod_max,
             compare: None,
-            anisotropy_clamp: 1,
+            anisotropy_clamp: self.anisotropy_clamp,
             border_color: None,
         }
     }
 
+    /// Set anisotropic filtering level (1-16)
+    pub fn with_anisotropy(mut self, level: u16) -> Self {
+        self.anisotropy_clamp = level.clamp(1, 16);
+        self
+    }
+
     /// Create wgpu sampler
-    pub fn create_sampler(&self) -> wgpu::Sampler {
-        let g = ctx();
-        g.device.create_sampler(&self.to_wgpu_descriptor())
+    pub fn create_sampler(&self) -> RenderResult<wgpu::Sampler> {
+        let g = try_ctx()?;
+        Ok(g.device.create_sampler(&self.to_wgpu_descriptor()))
     }
 
     /// Generate a descriptive name for this configuration
@@ -195,7 +205,7 @@ pub struct SamplerModeMatrix {
 
 impl SamplerModeMatrix {
     /// Generate the complete matrix of sampler modes
-    /// 3 address modes × 2 mag filters × 2 min filters × 2 mip filters = 24 combinations
+    /// 3 address modes x 2 mag filters x 2 min filters x 2 mip filters = 24 combinations
     pub fn generate_full() -> Self {
         let mut configs = Vec::new();
         let mut by_name = HashMap::new();
@@ -218,7 +228,7 @@ impl SamplerModeMatrix {
     }
 
     /// Generate a reduced matrix with commonly used combinations
-    /// 3 address modes × 2 filters × 2 mip filters = 12 combinations
+    /// 3 address modes x 2 filters x 2 mip filters = 12 combinations
     /// (mag_filter = min_filter for simplicity)
     pub fn generate_reduced() -> Self {
         let mut configs = Vec::new();
@@ -267,7 +277,7 @@ impl SamplerModeMatrix {
     pub fn create_all_samplers(&self) -> RenderResult<Vec<wgpu::Sampler>> {
         self.configs
             .iter()
-            .map(|config| Ok(config.create_sampler()))
+            .map(|config| config.create_sampler())
             .collect()
     }
 }
@@ -425,7 +435,7 @@ mod tests {
     fn test_sampler_matrix_generation() {
         let matrix = SamplerModeMatrix::generate_reduced();
 
-        // Should have 3 address modes × 2 filters × 2 mip filters = 12 combinations
+        // Should have 3 address modes x 2 filters x 2 mip filters = 12 combinations
         assert_eq!(matrix.len(), 12);
 
         // All configs should have unique names

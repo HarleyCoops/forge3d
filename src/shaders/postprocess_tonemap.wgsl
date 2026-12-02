@@ -1,4 +1,4 @@
-//! Tonemap post-process shader: HDR linear → tonemap → sRGB
+//! Tonemap post-process shader: HDR linear -> tonemap -> display target
 //! 
 //! Full-screen triangle approach with exposure control for converting
 //! HDR linear color space to sRGB output with tone mapping.
@@ -8,7 +8,7 @@ struct TonemapUniforms {
     exposure: f32,
     white_point: f32,
     gamma: f32,
-    operator_index: u32, // 0=Reinhard, 1=ReinhardExtended, 2=ACES, 3=Uncharted2, 4=Exposure
+    operator_index: u32, // shared TONEMAP_OPERATOR_* index
     // M6: LUT and white balance parameters
     lut_enabled: u32,        // 0=disabled, 1=enabled
     lut_strength: f32,       // LUT blend strength 0-1
@@ -16,7 +16,7 @@ struct TonemapUniforms {
     white_balance_enabled: u32, // 0=disabled, 1=enabled
     temperature: f32,        // Color temperature in Kelvin (2000-12000)
     tint: f32,               // Green-magenta tint (-1 to 1)
-    _pad0: f32,
+    output_gamma_enabled: f32, // 1 for linear UNORM targets, 0 for sRGB targets
     _pad1: f32,
 }
 
@@ -35,6 +35,7 @@ struct VertexOutput {
 // Vertex shader - generates full-screen triangle
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    det_seed(f32(vertex_index));
     // Full-screen triangle technique
     // Vertex 0: (-1, -1) -> UV (0, 1)
     // Vertex 1: (-1,  3) -> UV (0, -1) 
@@ -43,7 +44,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
         f32((vertex_index << 1u) & 2u),
         f32(vertex_index & 2u)
     );
-    let pos = vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+    let pos = vec4<f32>(det_barrier2(uv * 2.0) - 1.0, 0.0, 1.0);
     
     return VertexOutput(
         vec4<f32>(pos.x, -pos.y, pos.z, pos.w), // Flip Y for correct orientation
@@ -51,71 +52,28 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     );
 }
 
-// Reinhard tone mapping function
-fn reinhard_tonemap(color: vec3<f32>) -> vec3<f32> {
-    return color / (color + vec3<f32>(1.0));
-}
-
-// Extended Reinhard tone mapping with white point
-fn reinhard_extended_tonemap(color: vec3<f32>, white_point: f32) -> vec3<f32> {
-    let white_sq = white_point * white_point;
-    return color * (vec3<f32>(1.0) + color / white_sq) / (vec3<f32>(1.0) + color);
-}
-
-// ACES tone mapping function
-fn aces_tonemap(color: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((color * (a * color + b)) / (color * (c * color + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-// Uncharted 2 tone mapping
-fn uncharted2_tonemap_partial(x: vec3<f32>) -> vec3<f32> {
-    let a = 0.15;
-    let b = 0.50;
-    let c = 0.10;
-    let d = 0.20;
-    let e = 0.02;
-    let f = 0.30;
-    return ((x * (x * a + vec3<f32>(c * b)) + vec3<f32>(d * e)) / (x * (x * a + b) + vec3<f32>(d * f))) - vec3<f32>(e / f);
-}
-
-fn uncharted2_tonemap(color: vec3<f32>, white_point: f32) -> vec3<f32> {
-    let curr = uncharted2_tonemap_partial(color);
-    let white_scale = vec3<f32>(1.0) / uncharted2_tonemap_partial(vec3<f32>(white_point));
-    return curr * white_scale;
-}
-
-// Exposure tone mapping
-fn exposure_tonemap(color: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(1.0) - exp(-color);
-}
-
 // M6: White balance adjustment using temperature and tint
 // Based on Bradford chromatic adaptation
 fn apply_white_balance(color: vec3<f32>, temperature: f32, tint: f32) -> vec3<f32> {
     // Convert temperature to approximate RGB multipliers
     // Based on Kelvin to RGB approximation (simplified Planckian locus)
-    let temp_normalized = (temperature - 6500.0) / 5500.0; // Normalize around D65
+    let temp_normalized = det_div(temperature - 6500.0, 5500.0); // Normalize around D65
     
     // Temperature: negative = warmer (more red), positive = cooler (more blue)
     var r_mult = 1.0;
     var b_mult = 1.0;
     if (temp_normalized < 0.0) {
         // Warmer: boost red, reduce blue
-        r_mult = 1.0 - temp_normalized * 0.3;
-        b_mult = 1.0 + temp_normalized * 0.3;
+        r_mult = 1.0 - det_barrier(temp_normalized * 0.3);
+        b_mult = 1.0 + det_barrier(temp_normalized * 0.3);
     } else {
         // Cooler: reduce red, boost blue
-        r_mult = 1.0 - temp_normalized * 0.3;
-        b_mult = 1.0 + temp_normalized * 0.3;
+        r_mult = 1.0 - det_barrier(temp_normalized * 0.3);
+        b_mult = 1.0 + det_barrier(temp_normalized * 0.3);
     }
     
     // Tint: negative = more green, positive = more magenta
-    var g_mult = 1.0 - tint * 0.2;
+    var g_mult = 1.0 - det_barrier(tint * 0.2);
     
     return color * vec3<f32>(r_mult, g_mult, b_mult);
 }
@@ -126,68 +84,42 @@ fn sample_lut(color: vec3<f32>, lut_size: f32) -> vec3<f32> {
     let clamped = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
     
     // Scale to LUT coordinates (0.5/size to 1-0.5/size for proper texel centers)
-    let half_texel = 0.5 / lut_size;
-    let scale = (lut_size - 1.0) / lut_size;
-    let lut_coord = clamped * scale + half_texel;
+    let half_texel = det_div(0.5, lut_size);
+    let scale = det_div(lut_size - 1.0, lut_size);
+    let lut_coord = det_barrier3(clamped * scale) + half_texel;
     
     // Sample with trilinear filtering
     return textureSampleLevel(lut_texture, lut_sampler, lut_coord, 0.0).rgb;
 }
 
-// Linear to sRGB conversion
-fn linear_to_srgb(color: vec3<f32>) -> vec3<f32> {
-    return select(
-        pow(color, vec3<f32>(1.0 / 2.4)) * 1.055 - 0.055,
-        color * 12.92,
-        color <= vec3<f32>(0.0031308)
-    );
-}
-
-// Fragment shader - tonemap and convert to sRGB
+// Fragment shader - tonemap and write linear display color.
+// Rgba8UnormSrgb targets apply the final sRGB encode in hardware.
 @fragment  
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    det_seed(input.position.x);
     // Sample HDR input
     var color = textureSample(hdr_texture, hdr_sampler, input.uv).rgb;
     
     // M6: Apply white balance before exposure (in linear space)
     if (uniforms.white_balance_enabled > 0u) {
-        color = apply_white_balance(color, uniforms.temperature, uniforms.tint);
+        color = det_barrier3(apply_white_balance(color, uniforms.temperature, uniforms.tint));
     }
     
     // Apply exposure
-    let exposed_color = color * uniforms.exposure;
+    let exposed_color = det_barrier3(color * uniforms.exposure);
     
-    // Apply tone mapping based on operator selection
-    var tonemapped_color: vec3<f32>;
-    switch uniforms.operator_index {
-        case 0u: { // Reinhard
-            tonemapped_color = reinhard_tonemap(exposed_color);
-        }
-        case 1u: { // ReinhardExtended  
-            tonemapped_color = reinhard_extended_tonemap(exposed_color, uniforms.white_point);
-        }
-        case 2u: { // ACES
-            tonemapped_color = aces_tonemap(exposed_color);
-        }
-        case 3u: { // Uncharted2
-            tonemapped_color = uncharted2_tonemap(exposed_color, uniforms.white_point);
-        }
-        case 4u: { // Exposure
-            tonemapped_color = exposure_tonemap(exposed_color);
-        }
-        default: { // Default to Reinhard
-            tonemapped_color = reinhard_tonemap(exposed_color);
-        }
-    }
+    var tonemapped_color = tonemap_apply_operator(exposed_color, uniforms.operator_index, uniforms.white_point);
     
-    // M6: Apply 3D LUT after tonemapping (before gamma)
+    // M6: Apply 3D LUT after tonemapping (before display encode)
     if (uniforms.lut_enabled > 0u && uniforms.lut_size > 0.0) {
         let lut_color = sample_lut(tonemapped_color, uniforms.lut_size);
-        tonemapped_color = mix(tonemapped_color, lut_color, uniforms.lut_strength);
+        tonemapped_color = det_mix3(tonemapped_color, lut_color, uniforms.lut_strength);
     }
     
-    // Apply gamma correction (output linear→gamma corrected)
-    let gamma_corrected = pow(clamp(tonemapped_color, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / uniforms.gamma));
-    
-    return vec4<f32>(gamma_corrected, 1.0);
+    tonemapped_color = clamp(tonemapped_color, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (uniforms.output_gamma_enabled > 0.5) {
+        // NEPHELE captures into UNORM; sRGB targets retain hardware encoding.
+        tonemapped_color = linear_to_srgb(tonemapped_color);
+    }
+    return vec4<f32>(tonemapped_color, 1.0);
 }

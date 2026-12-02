@@ -2,33 +2,55 @@
 // GPU render helper functions for the interactive viewer
 // RELEVANT FILES: src/viewer/mod.rs
 
+use crate::core::resource_tracker::{tracked_create_buffer_init, tracked_create_texture};
 use crate::renderer::readback::read_texture_tight;
-use wgpu::util::DeviceExt;
+
+/// Arguments for render_view_to_rgba8_ex
+pub struct RenderViewArgs<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub comp_pl: &'a wgpu::RenderPipeline,
+    pub comp_bgl: &'a wgpu::BindGroupLayout,
+    pub sky_view: &'a wgpu::TextureView,
+    pub depth_view: &'a wgpu::TextureView,
+    pub fog_view: &'a wgpu::TextureView,
+    pub surface_format: wgpu::TextureFormat,
+    pub width: u32,
+    pub height: u32,
+    pub far: f32,
+    pub src_view: &'a wgpu::TextureView,
+    pub mode: u32,
+}
 
 /// Render a texture view through the compositor pipeline and return as RGBA8 bytes
-pub fn render_view_to_rgba8_ex(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    comp_pl: &wgpu::RenderPipeline,
-    comp_bgl: &wgpu::BindGroupLayout,
-    sky_view: &wgpu::TextureView,
-    depth_view: &wgpu::TextureView,
-    fog_view: &wgpu::TextureView,
-    surface_format: wgpu::TextureFormat,
-    width: u32,
-    height: u32,
-    far: f32,
-    src_view: &wgpu::TextureView,
-    mode: u32,
-) -> anyhow::Result<Vec<u8>> {
+pub fn render_view_to_rgba8_ex(args: RenderViewArgs) -> anyhow::Result<Vec<u8>> {
     use anyhow::Context;
+    let RenderViewArgs {
+        device,
+        queue,
+        comp_pl,
+        comp_bgl,
+        sky_view,
+        depth_view,
+        fog_view,
+        surface_format,
+        width,
+        height,
+        far,
+        src_view,
+        mode,
+    } = args;
+
     // Uniform for mode and far
     let params: [f32; 4] = [mode as f32, far, 0.0, 0.0];
-    let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("p51.comp.params"),
-        contents: bytemuck::cast_slice(&params),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
+    let ub = tracked_create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some("p51.comp.params"),
+            contents: bytemuck::cast_slice(&params),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        },
+    )?;
     // Sampler
     let comp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("p51.comp.sampler"),
@@ -69,20 +91,23 @@ pub fn render_view_to_rgba8_ex(
         ],
     });
     // Offscreen texture
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("p51.offscreen"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
+    let tex = tracked_create_texture(
+        device,
+        &wgpu::TextureDescriptor {
+            label: Some("p51.offscreen"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: surface_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    )?;
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("p51.comp.encoder"),

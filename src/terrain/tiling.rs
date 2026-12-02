@@ -124,7 +124,8 @@ impl QuadTreeNode {
 #[derive(Debug)]
 pub struct TileData {
     pub tile_id: TileId,
-    pub height_data: Vec<f32>, // Height values (width * height)
+    pub height_data: Vec<f32>,  // Height values (width * height)
+    pub coverage_data: Vec<u8>, // 255 = dynamic source, 0 = overview fallback
     pub width: u32,
     pub height: u32,
     pub host_memory_size: u64, // Size in bytes for memory tracking
@@ -132,10 +133,23 @@ pub struct TileData {
 
 impl TileData {
     pub fn new(tile_id: TileId, height_data: Vec<f32>, width: u32, height: u32) -> Self {
-        let host_memory_size = (height_data.len() * std::mem::size_of::<f32>()) as u64;
+        let coverage_data = vec![u8::MAX; height_data.len()];
+        Self::new_covered(tile_id, height_data, coverage_data, width, height)
+    }
+
+    pub fn new_covered(
+        tile_id: TileId,
+        height_data: Vec<f32>,
+        coverage_data: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let host_memory_size =
+            (height_data.len() * std::mem::size_of::<f32>() + coverage_data.len()) as u64;
         Self {
             tile_id,
             height_data,
+            coverage_data,
             width,
             height,
             host_memory_size,
@@ -166,9 +180,13 @@ impl TileCache {
         let tile_id = tile_data.tile_id;
         let memory_size = tile_data.host_memory_size;
 
-        // Check memory budget before insertion
+        // Atomically reserve/register before mutating the cache. This keeps
+        // tile-cache host memory in the same aggregate budget domain as
+        // tracked GPU buffers and scoped CPU reservations.
         let tracker = global_tracker();
-        tracker.check_budget(memory_size)?;
+        tracker
+            .track_buffer_allocation_labeled(memory_size, true, "terrain.tile-cache")
+            .map_err(|error| error.to_string())?;
 
         // If tile already exists, remove it first
         if let Some(old_data) = self.data.remove(&tile_id) {
@@ -182,8 +200,7 @@ impl TileCache {
             self.evict_oldest()?;
         }
 
-        // Insert new tile
-        tracker.track_buffer_allocation(memory_size, true);
+        // Insert new tile (the aggregate registration already succeeded).
         self.total_memory_usage += memory_size;
         self.data.insert(tile_id, tile_data);
         self.access_order.push_back(tile_id);
@@ -389,7 +406,7 @@ impl TilingSystem {
         pixel_size < 0.1 // Arbitrary threshold for demo
     }
 
-    /// Load tile data (stub implementation)
+    /// Load tile data using synthetic heights until a backing dataset is wired.
     pub fn load_tile(&mut self, tile_id: TileId) -> Result<(), String> {
         if self.tile_cache.contains(&tile_id) {
             return Ok(()); // Already loaded
@@ -406,7 +423,7 @@ impl TilingSystem {
         Ok(())
     }
 
-    /// Generate synthetic height data for a tile (placeholder)
+    /// Generate synthetic heights to keep the demo path deterministic without a data source.
     fn generate_synthetic_heights(&self, tile_id: TileId, width: u32, height: u32) -> Vec<f32> {
         let mut heights = Vec::with_capacity((width * height) as usize);
         let bounds = QuadTreeNode::calculate_bounds(&self.root_bounds, tile_id, self.tile_size);

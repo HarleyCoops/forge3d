@@ -1,11 +1,40 @@
-﻿# python/forge3d/path_tracing.pyi
+# python/forge3d/path_tracing.pyi
 # Type stubs for path tracing API skeleton (Workstream A).
 # This exists to keep the package typed and IDE-friendly.
 # RELEVANT FILES:python/forge3d/path_tracing.py,python/forge3d/__init__.pyi,tests/test_path_tracing_api.py
 
 from __future__ import annotations
-from typing import Tuple, Iterable, Dict, Mapping, Callable, Any, Optional
+from typing import Tuple, Iterable, Dict, Mapping, Callable, Any, Optional, Sequence
 import numpy as np
+from pathlib import Path
+from dataclasses import dataclass
+from os import PathLike
+from . import AtmosphereLutHandle
+from .atmosphere import AtmosphereSettings
+from .preparation import PreparationGrid
+from .raster_style import CategoricalRasterStyle
+import numpy as np
+
+class ExperimentalSyntheticOutput(RuntimeError): ...
+
+@dataclass(frozen=True)
+class TerrainRenderProgress:
+    completed_frames: int
+    tile: tuple[int, int] | None
+    variance: float | None
+    variance_at_frame: int | None
+    variance_age_frames: int | None
+    elapsed_seconds: float
+    checkpoint_path: Path | None
+    tile_complete: bool
+
+class TerrainRenderCancelled(RuntimeError):
+    code: str
+    progress: TerrainRenderProgress
+    checkpoint_path: Path | None
+    def __init__(self, progress: TerrainRenderProgress) -> None: ...
+
+ProgressCallback = Callable[[TerrainRenderProgress], bool | None]
 
 class PathTracer:
     def __init__(self, width: int, height: int, *, max_bounces: int = ..., seed: int = ..., tile: int | None = ...) -> None: ...
@@ -14,7 +43,7 @@ class PathTracer:
     def enable_scene_cache(self, enabled: bool = ..., *, capacity: int | None = ...) -> None: ...
     def reset_scene_cache(self) -> None: ...
     def cache_stats(self) -> Dict[str, int]: ...
-    def render_rgba(self, *, spp: int = ..., luminance_clamp: float | None = ..., firefly_clamp: float | None = ...) -> np.ndarray: ...
+    def render_rgba(self, *args: Any, spp: int = ..., luminance_clamp: float | None = ..., firefly_clamp: float | None = ..., synthetic_ok: bool = ..., certificate: bool | str | None = ..., cache: str | None = ..., **kwargs: Any) -> np.ndarray: ...
     def add_sphere(self, center: tuple[float, float, float], radius: float, material_or_color) -> None: ...
     def add_triangle(self, v0: tuple[float, float, float], v1: tuple[float, float, float], v2: tuple[float, float, float], material_or_color) -> None: ...
     def render_progressive(
@@ -25,9 +54,13 @@ class PathTracer:
         min_updates_per_sec: float = ..., 
         time_source: Callable[[], float] = ..., 
         spp: int = ..., 
+        synthetic_ok: bool = ...,
+        certificate: bool | str | None = ...,
+        cache: str | None = ...,
     ) -> np.ndarray: ...
 
 def create_path_tracer(width: int, height: int, *, max_bounces: int = ..., seed: int = ...) -> PathTracer: ...
+def render_rgba(*args: Any, certificate: bool | str | None = ..., cache: str | None = ..., **kwargs: Any) -> np.ndarray: ...
 def _fresnel_schlick(cos_theta: np.ndarray, F0: np.ndarray) -> np.ndarray: ...
 
 # AOV API (A14)
@@ -41,6 +74,9 @@ def render_aovs(
     seed: int = ..., 
     frames: int = ..., 
     use_gpu: bool = ..., 
+    synthetic_ok: bool = ...,
+    certificate: bool | str | None = ...,
+    cache: str | None = ...,
 ) -> Dict[str, np.ndarray]: ...
 
 def save_aovs(
@@ -51,3 +87,106 @@ def save_aovs(
 ) -> Dict[str, str]: ...
 
 def iter_tiles(width: int, height: int, tile: int) -> Iterable[Tuple[int, int, int, int]]: ...
+
+# ``earth_model="flat"`` requires ``refraction_model="none"``; unsupported
+# model names or pairs raise an exception and never silently fall back.
+def hybrid_render_terrain_reference(
+    heightmap: np.ndarray,
+    width: int,
+    height: int,
+    camera: dict | None = ...,
+    *,
+    spacing: Tuple[float, float] = ...,
+    exaggeration: float = ...,
+    albedo: Tuple[float, float, float] = ...,
+    albedo_map: np.ndarray | None = ...,
+    albedo_sampling: str | None = ...,
+    categorical_albedo: tuple[np.ndarray, CategoricalRasterStyle] | None = ...,
+    categorical_unlit: bool = ...,
+    camera_model: str | None = ...,
+    sensor_rect: Tuple[float, float, float, float] | None = ...,
+    full_width: int | None = ...,
+    full_height: int | None = ...,
+    pixel_offset: Optional[Tuple[int, int]] = ...,
+    turbidity: float = ...,
+    sun_azimuth_deg: float | None = ...,
+    sun_elevation_deg: float | None = ...,
+    solar_time: object | None = ...,
+    sun_intensity: float = ...,
+    sun_color: Sequence[float] | np.ndarray = ...,
+    env_map: np.ndarray | None = ...,
+    env_intensity: float = ...,
+    mesh_vertices: np.ndarray | None = ...,
+    mesh_indices: np.ndarray | None = ...,
+    spp: int = ...,
+    max_frames: int = ...,
+    min_frames: int = ...,
+    variance_threshold: float = ...,
+    seed: int = ...,
+    certificate: bool | str | PathLikeStr | None = ...,
+    cache: str | PathLikeStr | None = ...,
+    observer_latitude_deg: float | None = ...,
+    observer_longitude_deg: float | None = ...,
+    earth_model: str = ...,
+    sphere_radius_m: float = ...,
+    refraction_model: str = ...,
+    refraction_k: float = ...,
+    pressure_mbar: float | None = ...,
+    temperature_c: float | None = ...,
+    atmosphere: AtmosphereSettings | Mapping[str, object] | AtmosphereLutHandle | None = ...,
+    sdf_scene: object | None = ...,
+    on_progress: ProgressCallback | None = ...,
+    checkpoint_path: str | PathLike[str] | None = ...,
+    checkpoint_every: int | None = ...,
+    resume: bool = ...,
+) -> Dict[str, object]: ...
+
+def render_registered_terrain(
+    heightmap: np.ndarray,
+    grid: PreparationGrid,
+    width: int,
+    height: int,
+    *,
+    pixel_size: float,
+    centre: tuple[float, float] | None = ...,
+    drape: tuple[np.ndarray, PreparationGrid] | None = ...,
+    world_mesh: tuple[np.ndarray, np.ndarray] | None = ...,
+    certificate: bool | str | PathLikeStr | None = ...,
+    cache: str | PathLikeStr | None = ...,
+    **render_options: Any,
+) -> dict: ...
+
+def render_terrain_poster(
+    heightmap: np.ndarray,
+    width: int,
+    height: int,
+    camera: dict | None = ...,
+    *,
+    albedo_map: np.ndarray | None = ...,
+    albedo_sampling: str = ...,
+    tile: int = ...,
+    spacing: Tuple[float, float] = ...,
+    exaggeration: float = ...,
+    albedo: Tuple[float, float, float] = ...,
+    camera_model: str | None = ...,
+    sun_azimuth_deg: float = ...,
+    sun_elevation_deg: float = ...,
+    sun_intensity: float = ...,
+    sun_color: Sequence[float] | np.ndarray = ...,
+    env_map: np.ndarray | None = ...,
+    env_intensity: float = ...,
+    mesh_vertices: np.ndarray | None = ...,
+    mesh_indices: np.ndarray | None = ...,
+    spp: int = ...,
+    max_frames: int = ...,
+    min_frames: int = ...,
+    variance_threshold: float = ...,
+    seed: int = ...,
+    certificate: bool | str | None = ...,
+    cache: str | None = ...,
+    on_progress: ProgressCallback | None = ...,
+    checkpoint_path: str | PathLike[str] | None = ...,
+    checkpoint_every: int | None = ...,
+    resume: bool = ...,
+    **kwargs: Any,
+) -> Dict[str, object]: ...

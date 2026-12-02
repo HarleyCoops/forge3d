@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
-import argparse
 import math
 import os
 
@@ -17,6 +16,7 @@ from .terrain_params import (
     FogSettings as TerrainFogSettings,
     ReflectionSettings as TerrainReflectionSettings,
     TriplanarSettings,
+    DetailSettings,
     load_height_curve_lut,
     make_terrain_params_config,
 )
@@ -24,14 +24,11 @@ from .colormaps.core import (
     interpolate_hex_colors as _cm_interpolate_hex_colors,
     elevation_stops_from_hex_colors as _cm_elevation_stops,
 )
-from .render import (
-    _load_dem as _render_load_dem,
-)
 from .lighting import sun_direction_from_angles as _sun_direction_from_angles
 
 
-DEFAULT_DEM = Path("assets/Gore_Range_Albers_1m.tif")
-DEFAULT_HDR = Path("assets/snow_field_4k.hdr")
+DEFAULT_DEM = Path("assets/tif/Gore_Range_Albers_1m.tif")
+DEFAULT_HDR = Path("assets/hdri/snow_field_4k.hdr")
 DEFAULT_OUTPUT = Path("examples/out/terrain_demo.png")
 DEFAULT_SIZE = (1920, 1080)
 DEFAULT_DOMAIN = (200.0, 2200.0)
@@ -63,6 +60,75 @@ def _require_attributes(attr_names: Iterable[str]) -> None:
 
 def _normalize_preset_name(name: str) -> str:
     return "".join(c for c in str(name).strip().lower() if c not in {"-", "_", " ", "."})
+
+
+def _arg_was_explicit(args: Any, name: str) -> bool:
+    explicit = getattr(args, "_explicit_cli_args", None)
+    return bool(explicit is not None and str(name) in explicit)
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    try:
+        return abs(float(left) - float(right)) <= 1.0e-9
+    except (TypeError, ValueError):
+        return left == right
+
+
+def _set_arg_default(args: Any, name: str, value: Any, default: Any = None) -> None:
+    if value is None or _arg_was_explicit(args, name):
+        return
+    current = getattr(args, name, default)
+    if current is None or _values_equal(current, default):
+        setattr(args, name, value)
+
+
+def _preset_payload(name: str) -> Mapping[str, Any]:
+    try:
+        from . import presets as _presets
+
+        return dict(_presets.get(str(name)))
+    except Exception:
+        return {}
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _builtin_ibl_path(name: Any, *, prefer_local_assets: bool = True) -> Path | None:
+    """Resolve a named demo IBL.
+
+    ``prefer_local_assets=False`` selects the packaged deterministic fallback
+    even when optional, untracked high-resolution demo assets exist in a
+    checkout. Signed MapScene recipes use that hermetic mode.
+    """
+    key = _normalize_preset_name(str(name or ""))
+    if key not in {"clearsky", "clear"}:
+        return None
+    if prefer_local_assets:
+        root = Path(__file__).resolve().parents[2]
+        for relative in (
+            Path("assets") / "hdri" / "venice_sunrise_4k.hdr",
+            Path("assets") / "hdri" / "brown_photostudio_02_4k.hdr",
+        ):
+            candidate = root / relative
+            if candidate.exists():
+                return candidate
+
+    # The named source is a real built-in, not an optional local asset. Keep a
+    # tiny deterministic Radiance environment available in clean installations.
+    import tempfile
+
+    generated = Path(tempfile.gettempdir()) / "forge3d-clear-sky-v1.hdr"
+    expected = (
+        b"#?RADIANCE\n"
+        b"FORMAT=32-bit_rle_rgbe\n\n"
+        b"-Y 2 +X 2\n"
+        + bytes([180, 190, 205, 128]) * 4
+    )
+    if not generated.exists() or generated.read_bytes() != expected:
+        generated.write_bytes(expected)
+    return generated
 
 
 def check_camera_sun_alignment(
@@ -108,7 +174,10 @@ def check_camera_sun_alignment(
 
 
 def _load_dem(path: Path):
-    dem = _io.load_dem(str(path), fill_nodata_values=True)
+    if path.suffix.lower() == ".npy":
+        dem = _io.load_dem_from_array(np.load(path))
+    else:
+        dem = _io.load_dem(str(path), fill_nodata_values=True)
     data = getattr(dem, "data", None)
     if data is None:
         raise SystemExit("DEM object does not expose a .data array")
@@ -167,8 +236,10 @@ def _build_renderer_config(args: Any):
     overrides["exposure"] = float(args.exposure)
     if getattr(args, "brdf", None):
         overrides["brdf"] = args.brdf
-    if getattr(args, "shadows", None):
-        overrides["shadows"] = args.shadows
+    # P0.2/M3: Handle shadow_technique (new) or shadows (legacy alias)
+    shadow_tech = getattr(args, "shadow_technique", None) or getattr(args, "shadows", None)
+    if shadow_tech:
+        overrides["shadows"] = shadow_tech
     if getattr(args, "shadow_map_res", None) is not None:
         overrides["shadow_map_res"] = int(args.shadow_map_res)
     if getattr(args, "cascades", None) is not None:
@@ -190,6 +261,16 @@ def _build_renderer_config(args: Any):
         overrides["hdr"] = args.hdr
     if getattr(args, "volumetric", None):
         overrides["volumetric"] = _parse_volumetric_spec(str(args.volumetric))
+    # P0.1/M1: Wire OIT mode to renderer config
+    oit_mode = getattr(args, "oit", None)
+    if oit_mode is not None:
+        overrides["oit_mode"] = oit_mode
+    # P1.4: Wire TAA settings to renderer config
+    if getattr(args, "taa", False):
+        overrides["taa_enabled"] = True
+    taa_weight = getattr(args, "taa_history_weight", None)
+    if taa_weight is not None:
+        overrides["taa_history_weight"] = float(taa_weight)
     if getattr(args, "preset", None):
         try:
             from . import presets as _presets
@@ -268,12 +349,10 @@ def _parse_volumetric_spec(spec: str) -> dict[str, Any]:
 def _make_terrain_shadow_settings(shadow_config) -> TerrainShadowSettings:
     """Create ShadowSettings for terrain rendering with early validation.
     
-    Validates that the requested technique is actually implemented in the
-    terrain_pbr_pom.wgsl shader. VSM/EVSM/MSM are recognized by config but
-    NOT implemented (moment_maps binding exists but is never sampled).
+    Validates that the requested technique is supported by the terrain shader.
     
     Raises:
-        ValueError: If technique is VSM/EVSM/MSM (not implemented for terrain)
+        ValueError: If the technique is not supported for terrain.
     """
     settings = TerrainShadowSettings(
         enabled=shadow_config.enabled if shadow_config else True,
@@ -281,7 +360,7 @@ def _make_terrain_shadow_settings(shadow_config) -> TerrainShadowSettings:
         resolution=shadow_config.map_size if shadow_config else 4096,
         cascades=shadow_config.cascades if shadow_config else 3,
         max_distance=4000.0,
-        softness=shadow_config.light_size if shadow_config else 1.5,
+        softness=1.5,
         intensity=0.8,
         slope_scale_bias=0.001,
         depth_bias=shadow_config.moment_bias if shadow_config else 0.0005,
@@ -290,6 +369,9 @@ def _make_terrain_shadow_settings(shadow_config) -> TerrainShadowSettings:
         light_bleed_reduction=0.5,
         evsm_exponent=40.0,
         fade_start=1.0,
+        pcss_blocker_radius=shadow_config.pcss_blocker_radius if shadow_config else 6.0,
+        pcss_filter_radius=shadow_config.pcss_filter_radius if shadow_config else 4.0,
+        light_size=shadow_config.light_size if shadow_config else 1.0,
     )
     # Validate that technique is implemented in terrain shader
     settings.validate_for_terrain()
@@ -389,6 +471,53 @@ def _build_colormap(
     return f3d.Colormap1D.from_stops(stops=stops, domain=domain)
 
 
+def _build_detail_settings(args: Any) -> DetailSettings | None:
+    """Resolve demo DEM-detail flags, failing explicitly if generation fails."""
+    import subprocess
+    import sys
+
+    defaults = DetailSettings()
+    strength = float(getattr(args, "detail_strength", defaults.detail_strength))
+    sigma = float(getattr(args, "detail_sigma_px", defaults.detail_sigma_px))
+    fade_start = getattr(args, "detail_fade_start", None)
+    fade_end = getattr(args, "detail_fade_end", None)
+    detail_path = getattr(args, "detail_normals", None)
+    detail = DetailSettings(
+        normal_strength=0.0, albedo_noise=0.0,
+        detail_normal_path=str(detail_path) if detail_path is not None else None,
+        detail_strength=strength, detail_sigma_px=sigma,
+        fade_start=defaults.fade_start if fade_start is None else float(fade_start),
+        fade_end=defaults.fade_end if fade_end is None else float(fade_end),
+    )
+    for field in ("fade_start", "fade_end"):
+        if not math.isfinite(getattr(detail, field)):
+            raise ValueError(f"{field} must be finite")
+    if getattr(args, "render", None) == "p6":
+        if strength == 0.0 and not _arg_was_explicit(args, "detail_strength"):
+            strength = 0.5  # Existing P6 preset strength.
+        if detail_path is None and strength > 0.0:
+            generated_path = Path(args.output).with_suffix(".detail-normal.png").resolve()
+            command = [sys.executable, "-m", "forge3d._detail_normals",
+                       "--dem", str(Path(args.dem).resolve()),
+                       "--sigma-px", str(sigma), "--output", str(generated_path), "--flip-y"]
+            if getattr(args, "overwrite", False):
+                command.append("--overwrite")
+            print(f"[P6] Generating detail normal map (sigma={sigma} px)...")
+            result = subprocess.run(command, capture_output=True, text=True)
+            if result.returncode != 0 or not generated_path.is_file():
+                raise RuntimeError(f"detail_normal_path generation failed: {result.stderr or result.stdout}")
+            print(f"[P6] Generated: {generated_path}")
+            detail_path = generated_path
+    if detail_path is None and strength == 0.0:
+        return None
+    return DetailSettings(
+        enabled=strength > 0.0, normal_strength=0.0, albedo_noise=0.0,
+        detail_normal_path=str(detail_path) if detail_path is not None else None,
+        detail_strength=strength, detail_sigma_px=sigma,
+        fade_start=detail.fade_start, fade_end=detail.fade_end,
+    )
+
+
 def _build_params(
     size: tuple[int, int],
     render_scale: float,
@@ -425,6 +554,7 @@ def _build_params(
     lambert_contrast: float = 0.0,  # P5-L: Lambert contrast curve strength
     colormap_srgb: bool = False,  # P6.1: Use Rgba8UnormSrgb for colormap texture
     output_srgb_eotf: bool = False,  # P6.1: Use exact linear_to_srgb() output encoding
+    detail_config: DetailSettings | None = None,
 ):
     overlays = [
         f3d.OverlayLayer.from_colormap1d(
@@ -468,6 +598,7 @@ def _build_params(
         fog=fog_config,  # P2: Pass fog config (None = disabled)
         reflection=reflection_config,  # P4: Pass reflection config (None = disabled)
         triplanar=triplanar_config,  # P5-N: Pass triplanar config for normal_strength
+        detail=detail_config,
         lambert_contrast=lambert_contrast,  # P5-L: Pass lambert contrast
     )
     
@@ -497,7 +628,7 @@ def _save_image(img, path: Path) -> None:
             print("  Warning: Saved as .npy (no PNG writer available)")
 
 
-def _apply_luminance_unsharp(frame, strength: float, sigma: float = 2.5):
+def _apply_luminance_unsharp(frame, strength: float):
     """P5-US: Apply luminance unsharp mask for gradient enhancement.
     
     Enhances local contrast by boosting high-frequency luminance detail.
@@ -508,12 +639,10 @@ def _apply_luminance_unsharp(frame, strength: float, sigma: float = 2.5):
     Args:
         frame: Rendered frame (forge3d.Frame or numpy array)
         strength: Unsharp strength k in [0.1, 1.0]. Higher = more contrast.
-        sigma: Gaussian blur sigma (default 2.5 pixel for terrain detail)
-    
     Returns:
         Modified frame with enhanced gradients
     """
-    from scipy.ndimage import gaussian_filter, sobel
+    from scipy.ndimage import gaussian_filter
     
     # Get numpy array from frame
     if hasattr(frame, "to_numpy"):
@@ -591,23 +720,69 @@ def _apply_luminance_unsharp(frame, strength: float, sigma: float = 2.5):
 
 
 def _apply_preset_cli_defaults(args: Any) -> None:
-    """Apply preset-specific camera defaults for perspective relief presets."""
+    """Apply preset payload defaults to CLI args without overriding explicit flags."""
     preset_name = getattr(args, "preset", None)
     if not preset_name:
         return
 
-    key = _normalize_preset_name(preset_name)
-    if key != "rainierrelief":
+    preset = _preset_payload(str(preset_name))
+    if not preset:
         return
 
-    if getattr(args, "camera_mode", DEFAULT_CAMERA_MODE) == DEFAULT_CAMERA_MODE:
-        args.camera_mode = "mesh"
-    if float(getattr(args, "cam_theta", DEFAULT_CAM_THETA)) == DEFAULT_CAM_THETA:
-        args.cam_theta = 65.0
-    if float(getattr(args, "cam_phi", DEFAULT_CAM_PHI)) == DEFAULT_CAM_PHI:
-        args.cam_phi = 45.0
-    if float(getattr(args, "cam_fov", DEFAULT_CAM_FOV)) == DEFAULT_CAM_FOV:
-        args.cam_fov = 55.0
+    cli_params = _mapping(preset.get("cli_params"))
+    camera = _mapping(preset.get("camera"))
+    sun = _mapping(preset.get("sun"))
+    ibl = _mapping(preset.get("ibl"))
+
+    _set_arg_default(args, "camera_mode", cli_params.get("camera_mode") or camera.get("camera_mode"), DEFAULT_CAMERA_MODE)
+    _set_arg_default(args, "cam_radius", cli_params.get("cam_radius") or camera.get("radius"), DEFAULT_CAM_RADIUS)
+    _set_arg_default(args, "cam_theta", cli_params.get("cam_theta") or camera.get("theta_deg") or camera.get("elevation_deg"), DEFAULT_CAM_THETA)
+    _set_arg_default(args, "cam_phi", cli_params.get("cam_phi") or camera.get("azimuth_deg"), DEFAULT_CAM_PHI)
+    _set_arg_default(args, "cam_fov", cli_params.get("cam_fov") or camera.get("fov_deg"), DEFAULT_CAM_FOV)
+
+    if (
+        sun.get("azimuth_deg") is not None
+        and getattr(args, "sun_azimuth", None) is None
+        and not _arg_was_explicit(args, "sun_azimuth")
+    ):
+        args.sun_azimuth = sun["azimuth_deg"]
+        args._preset_compass_azimuth = args.sun_azimuth
+    _set_arg_default(args, "sun_elevation", sun.get("elevation_deg"), None)
+    _set_arg_default(args, "sun_intensity", sun.get("intensity"), None)
+    _set_arg_default(args, "sun_color", sun.get("color"), None)
+
+    _set_arg_default(args, "ibl_intensity", ibl.get("intensity"), 1.0)
+    _set_arg_default(args, "hdr", ibl.get("path") or ibl.get("hdr_path") or _builtin_ibl_path(ibl.get("builtin")), DEFAULT_HDR)
+    _set_arg_default(args, "z_scale", preset.get("exaggeration"), 2.0)
+
+
+def _terrain_light_azimuth(args: Any, azimuth_deg: float) -> float:
+    # Named presets use compass bearings (north = 0). The terrain shader
+    # measures from +X (east) toward +Y (south). Raw CLI angles already use
+    # renderer coordinates, even when they numerically match a preset.
+    if (
+        getattr(args, "preset", None)
+        and not _arg_was_explicit(args, "sun_azimuth")
+        and getattr(args, "_preset_compass_azimuth", None) == azimuth_deg
+    ):
+        return azimuth_deg - 90.0
+    return azimuth_deg
+
+
+def _apply_preset_dem_defaults(args: Any, terrain_span: float) -> None:
+    """Apply preset defaults that depend on DEM dimensions."""
+    preset_name = getattr(args, "preset", None)
+    if not preset_name or _arg_was_explicit(args, "cam_radius"):
+        return
+
+    preset = _preset_payload(str(preset_name))
+    camera = _mapping(preset.get("camera"))
+    radius_scale = camera.get("radius_scale")
+    if radius_scale is None:
+        return
+    current = getattr(args, "cam_radius", DEFAULT_CAM_RADIUS)
+    if current is None or _values_equal(current, DEFAULT_CAM_RADIUS):
+        setattr(args, "cam_radius", max(1.0, float(terrain_span)) * float(radius_scale))
 
 
 def render_sunrise_to_noon_sequence(
@@ -617,10 +792,24 @@ def render_sunrise_to_noon_sequence(
     output_dir: Path,
     size: tuple[int, int] = (320, 180),
     steps: int = 4,
+    certificate: bool | str | Path = False,
+    cache: str | Path | None = None,
 ) -> list[Path]:
     """Render a short sunrise-to-noon sequence using RendererConfig."""
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    if isinstance(certificate, (str, Path)):
+        Path(certificate).mkdir(parents=True, exist_ok=True)
+
+    use_native = bool(f3d.has_gpu()) and all(
+        hasattr(f3d, name)
+        for name in ("Session", "TerrainRenderer", "MaterialSet", "IBL", "TerrainRenderParams")
+    )
+    if not use_native:
+        raise RuntimeError(
+            "render_sunrise_to_noon_sequence requires the native terrain renderer; "
+            "the fallback triangle placeholder has been removed"
+        )
 
     dem = _load_dem(dem_path)
     heightmap_array = getattr(dem, "data", None)
@@ -649,11 +838,6 @@ def render_sunrise_to_noon_sequence(
             "max_steps": 48,
         },
     }
-
-    use_native = bool(f3d.has_gpu()) and all(
-        hasattr(f3d, name)
-        for name in ("Session", "TerrainRenderer", "MaterialSet", "IBL", "TerrainRenderParams")
-    )
 
     sess = None
     renderer_native = None
@@ -695,7 +879,8 @@ def render_sunrise_to_noon_sequence(
 
         cfg = load_renderer_config(None, overrides)
 
-        if use_native and sess is not None and renderer_native is not None and materials is not None and ibl is not None:
+        out_path = output_dir / f"terrain_sunrise_{idx:02d}.png"
+        if sess is not None and renderer_native is not None and materials is not None and ibl is not None:
             ibl_enabled = "ibl" in cfg.gi.modes
             clip_far = max(6000.0, terrain_span * 1.5)
             params = _build_params(
@@ -724,13 +909,19 @@ def render_sunrise_to_noon_sequence(
                 params=params,
                 heightmap=heightmap_array,
                 target=None,
+                certificate=(
+                    Path(certificate) / f"terrain_sunrise_{idx:02d}.certificate.json"
+                    if isinstance(certificate, (str, Path))
+                    else out_path.with_suffix(".certificate.json")
+                    if certificate
+                    else False
+                ),
+                cache=cache,
             )
             rgba = frame.to_numpy()
         else:
-            renderer_fallback = f3d.Renderer(width, height, config=cfg)
-            rgba = renderer_fallback.render_triangle_rgba()
+            raise RuntimeError("native terrain renderer initialization was incomplete")
 
-        out_path = output_dir / f"terrain_sunrise_{idx:02d}.png"
         _save_image(rgba, out_path)
         outputs.append(out_path)
 
@@ -783,6 +974,7 @@ def run(args: Any) -> int:
 
     dem = _load_dem(args.dem)
     dem_dx_m, dem_dy_m, terrain_span, spacing_note = _dem_spacing_info(dem)
+    _apply_preset_dem_defaults(args, terrain_span)
     heightmap_array = dem.data
 
     if getattr(args, "colormap_domain", None) is not None:
@@ -943,43 +1135,11 @@ def run(args: Any) -> int:
             water_plane_height=reflection_plane_height,
         )
 
-    # P6: Parse detail normal parameters from CLI
-    render_mode = getattr(args, "render", None)
-    detail_normal_path = getattr(args, "detail_normals", None)
-    detail_strength = float(getattr(args, "detail_strength", 0.0) or 0.0)
-    detail_sigma_px = float(getattr(args, "detail_sigma_px", 3.0) or 3.0)
-    
-    # P6 render mode preset: auto-generate detail normals if not provided
-    if render_mode == "p6":
-        if detail_normal_path is None:
-            # Auto-generate detail normals from DEM
-            generated_path = Path("assets/generated") / f"detail_normal_sigma{detail_sigma_px:.1f}.png"
-            if not generated_path.exists():
-                print(f"[P6] Generating detail normal map (sigma={detail_sigma_px} px)...")
-                import subprocess
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        str(Path(__file__).parent.parent.parent / "tools" / "detail_normals.py"),
-                        "--dem", str(args.dem),
-                        "--sigma-px", str(detail_sigma_px),
-                        "--output", str(generated_path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode != 0:
-                    print(f"[P6] Warning: Failed to generate detail normals: {result.stderr}")
-                else:
-                    print(f"[P6] Generated: {generated_path}")
-            detail_normal_path = generated_path
-        # P6 preset: enable detail normals with default strength
-        if detail_strength <= 0.0:
-            detail_strength = 0.5  # P6 default strength
-    
-    # Log P6 detail normal configuration
-    if detail_normal_path is not None and detail_strength > 0.0:
-        print(f"[P6] Detail normals: {detail_normal_path} (strength={detail_strength:.2f})")
+    detail_config = _build_detail_settings(args)
+    if detail_config is not None and detail_config.enabled:
+        print(f"[P6] Detail normals: {detail_config.detail_normal_path} "
+              f"(strength={detail_config.detail_strength:.2f}, "
+              f"fade={detail_config.fade_start:g}–{detail_config.fade_end:g} world units)")
 
     # Log shadow technique selection (P6.2 acceptance criterion B)
     shadow_cfg = renderer_config.shadows
@@ -999,7 +1159,7 @@ def run(args: Any) -> int:
         colormap_strength=float(args.colormap_strength),
         ibl_enabled=ibl_enabled,
         pom_enabled=not bool(getattr(args, "pom_disabled", False)),
-        light_azimuth_deg=sun_azimuth_deg,
+        light_azimuth_deg=_terrain_light_azimuth(args, sun_azimuth_deg),
         light_elevation_deg=sun_elevation_deg,
         sun_intensity=sun_intensity,
         sun_color=sun_color,
@@ -1022,6 +1182,7 @@ def run(args: Any) -> int:
         lambert_contrast=float(getattr(args, "lambert_contrast", 0.0)),  # P5-L
         colormap_srgb=bool(getattr(args, "colormap_srgb", False)),  # P6.1
         output_srgb_eotf=bool(getattr(args, "output_srgb_eotf", False)),  # P6.1
+        detail_config=detail_config,
     )
 
     renderer = f3d.TerrainRenderer(sess)

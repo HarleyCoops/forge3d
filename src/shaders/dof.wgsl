@@ -29,7 +29,10 @@ struct DofUniforms {
     // Debug and visualization
     debug_mode: u32,           // Debug visualization mode
     show_coc: u32,            // Show circle-of-confusion
-    _padding: vec2<f32>,      // Padding for alignment
+
+    // M3: Tilt-shift parameters for Scheimpflug effect
+    tilt_pitch: f32,          // Tilt around horizontal axis (radians)
+    tilt_yaw: f32,            // Tilt around vertical axis (radians)
 };
 
 @group(0) @binding(0) var<uniform> dof_params: DofUniforms;
@@ -39,7 +42,7 @@ struct DofUniforms {
 @group(0) @binding(4) var dof_output: texture_storage_2d<rgba16float, write>;
 
 // Poisson disk samples for gather blur (precomputed for different quality levels)
-const POISSON_SAMPLES_16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
+var<private> POISSON_SAMPLES_16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
     vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),
     vec2<f32>(-0.094184101, -0.92938870), vec2<f32>(0.34495938, 0.29387760),
     vec2<f32>(-0.91588581, 0.45771432), vec2<f32>(-0.81544232, -0.87912464),
@@ -50,7 +53,7 @@ const POISSON_SAMPLES_16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
     vec2<f32>(0.19984126, 0.78641367), vec2<f32>(0.14383161, -0.14100790)
 );
 
-const POISSON_SAMPLES_32: array<vec2<f32>, 32> = array<vec2<f32>, 32>(
+var<private> POISSON_SAMPLES_32: array<vec2<f32>, 32> = array<vec2<f32>, 32>(
     vec2<f32>(-0.975402, -0.0711386), vec2<f32>(-0.920505, -0.41142), vec2<f32>(-0.883908, 0.217872),
     vec2<f32>(-0.884518, 0.568041), vec2<f32>(-0.811945, 0.90521), vec2<f32>(-0.792474, -0.779962),
     vec2<f32>(-0.614856, 0.386578), vec2<f32>(-0.580859, -0.208777), vec2<f32>(-0.53795, 0.716666),
@@ -65,7 +68,7 @@ const POISSON_SAMPLES_32: array<vec2<f32>, 32> = array<vec2<f32>, 32>(
 );
 
 // Hexagonal sample pattern for bokeh simulation
-const HEX_SAMPLES: array<vec2<f32>, 7> = array<vec2<f32>, 7>(
+var<private> HEX_SAMPLES: array<vec2<f32>, 7> = array<vec2<f32>, 7>(
     vec2<f32>(0.0, 0.0),                    // Center
     vec2<f32>(1.0, 0.0),                    // Right
     vec2<f32>(0.5, 0.866025),               // Top-right
@@ -74,6 +77,45 @@ const HEX_SAMPLES: array<vec2<f32>, 7> = array<vec2<f32>, 7>(
     vec2<f32>(-0.5, -0.866025),             // Bottom-left
     vec2<f32>(0.5, -0.866025)               // Bottom-right
 );
+
+// M3: Calculate effective focus distance with tilt-shift (Scheimpflug principle)
+// The tilted focus plane varies focus distance across the image
+fn calculate_tilted_focus_distance(uv: vec2<f32>) -> f32 {
+    // Convert UV to normalized screen coordinates centered at origin [-1, 1]
+    let centered_uv = (uv - 0.5) * 2.0;
+    
+    // Calculate tilt offset based on screen position
+    // Tilt pitch affects vertical (Y) variation
+    // Tilt yaw affects horizontal (X) variation
+    let tilt_offset = centered_uv.y * tan(dof_params.tilt_pitch) + 
+                      centered_uv.x * tan(dof_params.tilt_yaw);
+    
+    // Scale the tilt effect by focus distance to create realistic plane tilt
+    // A larger focus distance means more dramatic variation across the frame
+    let focus_variation = dof_params.focus_distance * tilt_offset * 0.5;
+    
+    // Return modified focus distance (clamped to positive values)
+    return max(dof_params.focus_distance + focus_variation, 0.1);
+}
+
+// Calculate circle of confusion (CoC) from depth with tilt-shift support
+fn calculate_coc_tilt(depth: f32, uv: vec2<f32>) -> f32 {
+    // Get effective focus distance for this pixel (accounts for tilt)
+    let effective_focus = calculate_tilted_focus_distance(uv);
+    
+    let object_distance = depth;
+    let distance_diff = abs(object_distance - effective_focus);
+    let denominator = object_distance * (effective_focus + dof_params.focal_length);
+    
+    if (denominator < 0.001) {
+        return 0.0;
+    }
+    
+    let coc = (dof_params.aperture * dof_params.focal_length * distance_diff) / denominator;
+    let coc_pixels = coc * dof_params.sensor_size * dof_params.blur_radius_scale;
+    
+    return clamp(coc_pixels + dof_params.coc_bias, 0.0, dof_params.max_blur_radius);
+}
 
 // Calculate circle of confusion (CoC) from depth
 fn calculate_coc(depth: f32) -> f32 {
@@ -113,14 +155,14 @@ fn get_field_type(depth: f32) -> u32 {
 
 // Sample color with bilateral filtering (depth-aware)
 fn sample_bilateral(uv: vec2<f32>, center_depth: f32, blur_radius: f32) -> vec4<f32> {
-    let sample_depth = textureSample(depth_texture, color_sampler, uv).r;
+    let sample_depth = textureSampleLevel(depth_texture, color_sampler, uv, 0.0).r;
     let depth_diff = abs(sample_depth - center_depth);
 
     // Reduce weight for samples with significantly different depths
     let depth_weight = exp(-depth_diff * 10.0);
     let spatial_weight = 1.0; // Could add spatial weighting here
 
-    let color = textureSample(color_texture, color_sampler, uv);
+    let color = textureSampleLevel(color_texture, color_sampler, uv, 0.0);
     let weight = depth_weight * spatial_weight;
 
     return vec4<f32>(color.rgb * weight, weight);
@@ -229,8 +271,16 @@ fn cs_dof(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let uv = (vec2<f32>(pixel_coord) + 0.5) / dof_params.screen_size;
 
     // Sample depth and calculate CoC
-    let depth = textureSample(depth_texture, color_sampler, uv).r;
-    let coc = calculate_coc(depth);
+    let depth = textureSampleLevel(depth_texture, color_sampler, uv, 0.0).r;
+    
+    // M3: Use tilt-shift CoC calculation when tilt is enabled
+    let has_tilt = abs(dof_params.tilt_pitch) > 0.001 || abs(dof_params.tilt_yaw) > 0.001;
+    var coc: f32;
+    if (has_tilt) {
+        coc = calculate_coc_tilt(depth, uv);
+    } else {
+        coc = calculate_coc(depth);
+    }
     let field_type = get_field_type(depth);
 
     var final_color: vec4<f32>;
@@ -251,7 +301,7 @@ fn cs_dof(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     } else {
         // Standard DOF rendering
-        let base_color = textureSample(color_texture, color_sampler, uv);
+        let base_color = textureSampleLevel(color_texture, color_sampler, uv, 0.0);
 
         if (coc < 0.5) {
             // Sharp/in-focus region
@@ -275,7 +325,10 @@ fn cs_dof(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // Apply CoC visualization if enabled
     if (dof_params.show_coc == 1u && dof_params.debug_mode == 0u) {
         let coc_overlay = coc / dof_params.max_blur_radius;
-        final_color.rgb = mix(final_color.rgb, vec3<f32>(1.0, 1.0, 0.0), coc_overlay * 0.3);
+        final_color = vec4<f32>(
+            mix(final_color.rgb, vec3<f32>(1.0, 1.0, 0.0), coc_overlay * 0.3),
+            final_color.a,
+        );
     }
 
     textureStore(dof_output, pixel_coord, final_color);
@@ -293,12 +346,12 @@ fn cs_dof_separable_h(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     let uv = (vec2<f32>(pixel_coord) + 0.5) / dof_params.screen_size;
-    let depth = textureSample(depth_texture, color_sampler, uv).r;
+    let depth = textureSampleLevel(depth_texture, color_sampler, uv, 0.0).r;
     let coc = calculate_coc(depth);
 
     if (coc < 0.5) {
         // No blur needed
-        let color = textureSample(color_texture, color_sampler, uv);
+        let color = textureSampleLevel(color_texture, color_sampler, uv, 0.0);
         textureStore(dof_output, pixel_coord, color);
         return;
     }
@@ -316,7 +369,7 @@ fn cs_dof_separable_h(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
         if (sample_uv.x >= 0.0 && sample_uv.x <= 1.0) {
             let weight = exp(-f32(i * i) * 0.25); // Gaussian weight
-            let color = textureSample(color_texture, color_sampler, sample_uv);
+            let color = textureSampleLevel(color_texture, color_sampler, sample_uv, 0.0);
 
             total_color += color.rgb * weight;
             total_weight += weight;
@@ -341,12 +394,12 @@ fn cs_dof_separable_v(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     let uv = (vec2<f32>(pixel_coord) + 0.5) / dof_params.screen_size;
-    let depth = textureSample(depth_texture, color_sampler, uv).r;
+    let depth = textureSampleLevel(depth_texture, color_sampler, uv, 0.0).r;
     let coc = calculate_coc(depth);
 
     if (coc < 0.5) {
         // No blur needed
-        let color = textureSample(color_texture, color_sampler, uv);
+        let color = textureSampleLevel(color_texture, color_sampler, uv, 0.0);
         textureStore(dof_output, pixel_coord, color);
         return;
     }
@@ -364,7 +417,7 @@ fn cs_dof_separable_v(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
         if (sample_uv.y >= 0.0 && sample_uv.y <= 1.0) {
             let weight = exp(-f32(i * i) * 0.25); // Gaussian weight
-            let color = textureSample(color_texture, color_sampler, sample_uv);
+            let color = textureSampleLevel(color_texture, color_sampler, sample_uv, 0.0);
 
             total_color += color.rgb * weight;
             total_weight += weight;

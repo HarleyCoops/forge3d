@@ -10,10 +10,6 @@ in various contexts, including matplotlib integration for visualization
 and analysis workflows.
 """
 
-from typing import Optional, Any
-import warnings
-
-
 # Optional matplotlib display helpers
 try:
     from .mpl_display import (
@@ -27,6 +23,7 @@ except ImportError:
     _HAS_MATPLOTLIB_DISPLAY = False
     
     def _matplotlib_display_unavailable(*args, **kwargs):
+        del args, kwargs
         raise ImportError(
             "Matplotlib is required for display helpers. "
             "Install with: pip install matplotlib"

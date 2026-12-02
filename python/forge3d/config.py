@@ -63,35 +63,37 @@ _BRDF_MODELS: Dict[str, str] = {
 }
 
 # Supported shadow techniques for terrain rendering
-# Note: VSM/EVSM/MSM require moment-based shadow maps not implemented for terrain
+# P0.2/M3: VSM/EVSM/MSM now fully supported with moment-based shadow maps
 _SHADOW_TECHNIQUES: Dict[str, str] = {
     "none": "none",  # P0: Disable shadows entirely
     "hard": "hard",  # Single-sample, hard-edged shadows
     "pcf": "pcf",    # Percentage-closer filtering (soft edges)
     "pcss": "pcss",  # Percentage-closer soft shadows (variable penumbra)
+    "vsm": "vsm",    # Variance shadow maps (soft shadows, potential light leaks)
+    "evsm": "evsm",  # Exponential variance shadow maps (reduced light leaks)
+    "msm": "msm",    # Moment shadow maps (high quality, 4 moments)
 }
 
-# Unsupported techniques that require moment-based shadow maps
-_UNSUPPORTED_SHADOW_TECHNIQUES: set = {"vsm", "evsm", "msm", "csm"}
+# CSM is a pipeline, not a filter technique - provide clear error message
+_UNSUPPORTED_SHADOW_TECHNIQUES: set = {"csm"}
 
 def validate_shadow_technique(technique: str) -> str:
     """Validate shadow technique and provide clear error for unsupported ones."""
     key = _normalize_key(technique)
     if key in _UNSUPPORTED_SHADOW_TECHNIQUES:
         supported = ", ".join(sorted(_SHADOW_TECHNIQUES.keys()))
-        if key == "csm":
-            raise ValueError(
-                f"Shadow technique 'csm' is not a valid filter option. "
-                f"CSM (Cascaded Shadow Maps) is the underlying pipeline used by all techniques. "
-                f"Use --shadows with one of: {supported}"
-            )
-        else:
-            raise ValueError(
-                f"Shadow technique '{technique}' is not implemented for terrain rendering. "
-                f"VSM/EVSM/MSM require moment-based shadow map formats not yet supported. "
-                f"Supported techniques: {supported}"
-            )
+        raise ValueError(
+            f"Shadow technique 'csm' is not a valid filter option. "
+            f"CSM (Cascaded Shadow Maps) is the underlying pipeline used by all techniques. "
+            f"Use --shadow-technique with one of: {supported}"
+        )
     return _normalize_choice(technique, _SHADOW_TECHNIQUES, "shadow technique")
+
+
+def _plain_mapping(value: Any, name: str) -> Dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{name} must be a mapping")
+    return copy.deepcopy(dict(value))
 
 _GI_MODES: Dict[str, str] = {
     "none": "none",
@@ -466,12 +468,13 @@ class ShadowParams:
         return base
 
     def requires_moments(self) -> bool:
-        # Note: VSM/EVSM/MSM are not supported for terrain rendering
-        # This method returns False for all supported techniques
-        return False
+        """Return True if technique requires moment-based shadow maps (VSM/EVSM/MSM)."""
+        return self.technique in {"vsm", "evsm", "msm"}
 
     def atlas_memory_bytes(self) -> int:
-        bpp = 8 if self.requires_moments() else 4
+        # Depth32Float (4) plus the Rgba16Float moment atlas (8) and its
+        # persistent separable-blur intermediate (8).
+        bpp = 20 if self.requires_moments() else 4
         return int(self.map_size) * int(self.map_size) * bpp * max(1, int(self.cascades))
 
 
@@ -512,6 +515,10 @@ class RendererConfig:
     shadows: ShadowParams = field(default_factory=ShadowParams)
     gi: GiParams = field(default_factory=GiParams)
     atmosphere: AtmosphereParams = field(default_factory=AtmosphereParams)
+    camera: Dict[str, Any] = field(default_factory=dict)
+    sun: Dict[str, Any] = field(default_factory=dict)
+    ibl: Dict[str, Any] = field(default_factory=dict)
+    exaggeration: Optional[float] = None
     brdf_override: Optional[str] = None
 
     def to_dict(self) -> dict:
@@ -522,6 +529,14 @@ class RendererConfig:
             "gi": self.gi.to_dict(),
             "atmosphere": self.atmosphere.to_dict(),
         }
+        if self.camera:
+            data["camera"] = copy.deepcopy(self.camera)
+        if self.sun:
+            data["sun"] = copy.deepcopy(self.sun)
+        if self.ibl:
+            data["ibl"] = copy.deepcopy(self.ibl)
+        if self.exaggeration is not None:
+            data["exaggeration"] = float(self.exaggeration)
         if self.brdf_override is not None:
             data["brdf_override"] = self.brdf_override
         return data
@@ -534,13 +549,18 @@ class RendererConfig:
             light.validate(idx)
         if self.shadows.enabled:
             if self.shadows.map_size <= 0:
-                raise ValueError("shadows.map_size must be greater than zero when shadows are enabled")
-            if self.shadows.map_size & (self.shadows.map_size - 1) != 0:
+                raise ValueError(
+                    "shadows.map_size must be greater than zero when shadows are enabled"
+                )
+            if self.shadows.map_size & (self.shadows.map_size - 1):
                 raise ValueError("shadows.map_size must be a power of two")
-            if self.shadows.technique in {"pcss", "pcf", "vsm", "evsm", "msm", "csm"} and self.shadows.map_size < 256:
-                raise ValueError("shadows.map_size should be at least 256 for filtered techniques")
-            if self.shadows.technique == "csm" and self.shadows.cascades < 2:
-                raise ValueError("shadows.cascades must be >= 2 when using cascaded shadow maps")
+            if (
+                self.shadows.technique in {"pcss", "pcf", "vsm", "evsm", "msm"}
+                and self.shadows.map_size < 256
+            ):
+                raise ValueError(
+                    "shadows.map_size should be at least 256 for filtered techniques"
+                )
             if not (1 <= self.shadows.cascades <= 4):
                 raise ValueError("shadows.cascades must be within [1, 4]")
             if self.shadows.technique == "pcss":
@@ -569,8 +589,18 @@ class RendererConfig:
         for mode in self.gi.modes:
             if mode == "ibl":
                 has_env = any(light.type == "environment" and light.hdr_path for light in self.lighting.lights)
-                if not has_env and self.atmosphere.hdr_path is None:
-                    raise ValueError("gi mode 'ibl' requires either an environment light or atmosphere.hdr_path")
+                has_ibl_path = any(self.ibl.get(key) for key in ("path", "hdr_path", "environment_path"))
+                builtin = str(self.ibl.get("builtin") or "").lower().replace("_", "").replace("-", "")
+                has_builtin = builtin in {"clear", "clearsky"}
+                if builtin and not has_builtin:
+                    raise ValueError(f"unknown built-in IBL source: {self.ibl['builtin']!r}")
+                if not has_env and self.atmosphere.hdr_path is None and not has_ibl_path and not has_builtin:
+                    raise ValueError(
+                        "gi mode 'ibl' requires an environment light, atmosphere.hdr_path, "
+                        "ibl path, or recognized built-in IBL source"
+                    )
+        if self.exaggeration is not None and float(self.exaggeration) <= 0.0:
+            raise ValueError("exaggeration must be positive")
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], default: Optional["RendererConfig"] = None) -> "RendererConfig":
@@ -600,6 +630,15 @@ class RendererConfig:
                 base.atmosphere = AtmosphereParams.from_mapping(data["atmosphere"], base.atmosphere)
             else:
                 raise TypeError("atmosphere must be a mapping")
+        if "camera" in data:
+            base.camera = _plain_mapping(data["camera"], "camera")
+        if "sun" in data:
+            base.sun = _plain_mapping(data["sun"], "sun")
+        if "ibl" in data:
+            base.ibl = _plain_mapping(data["ibl"], "ibl")
+        if "exaggeration" in data:
+            value = data["exaggeration"]
+            base.exaggeration = None if value is None else float(value)
         if "brdf_override" in data:
             value = data["brdf_override"]
             base.brdf_override = None if value is None else _normalize_choice(value, _BRDF_MODELS, "BRDF model")
@@ -662,6 +701,13 @@ def _build_override_mapping(overrides: Mapping[str, Any]) -> Dict[str, Dict[str,
                 out.setdefault("atmosphere", {}).update(value)
             else:
                 raise TypeError("atmosphere override must be a mapping")
+        elif key in {"camera", "sun", "ibl"}:
+            if isinstance(value, Mapping):
+                out.setdefault(key, {}).update(value)
+            else:
+                raise TypeError(f"{key} override must be a mapping")
+        elif key == "exaggeration":
+            out["exaggeration"] = value
         elif key == "brdf_override":
             out["brdf_override"] = value
         else:
@@ -722,6 +768,10 @@ def split_renderer_overrides(kwargs: MutableMapping[str, Any]) -> Tuple[Dict[str
         "hdr_path",
         "volumetric",
         "atmosphere",
+        "camera",
+        "sun",
+        "ibl",
+        "exaggeration",
         "brdf_override",
     }
     for key, value in list(kwargs.items()):

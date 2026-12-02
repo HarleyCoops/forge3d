@@ -4,8 +4,9 @@ This module provides high-level Python wrappers around the vector graphics
 functionality, including polygons, lines, points, and graphs.
 """
 
+import json
 import numpy as np
-from typing import Optional, List, Union, Tuple
+from typing import Any, Mapping, Optional, List, Tuple
 from ._forge3d import (
     add_polygons_py,
     add_lines_py, 
@@ -22,8 +23,88 @@ __all__ = [
     'add_graph',
     'clear_vectors',
     'get_vector_counts',
+    'render_analytic',
+    'coverage_report',
     'VectorScene',
 ]
+
+
+def _analytic_scene_json(scene: Mapping[str, Any]) -> str:
+    if not isinstance(scene, Mapping):
+        raise TypeError("scene must be a mapping")
+    width = int(scene.get("width", 0))
+    height = int(scene.get("height", 0))
+    if width <= 0 or height <= 0:
+        raise ValueError("scene width and height must be positive")
+    layers = scene.get("layers")
+    if not isinstance(layers, list) or not layers:
+        raise ValueError("scene must contain at least one vector layer")
+    for index, layer in enumerate(layers):
+        if not isinstance(layer, Mapping):
+            raise TypeError(f"scene layer {index} must be a mapping")
+        if layer.get("quality", "default") != "analytic":
+            raise ValueError(
+                f"scene layer {index} must explicitly set quality='analytic'; "
+                "the existing vector pipelines remain the default"
+            )
+    return json.dumps(scene, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _render_analytic_details(
+    scene: Mapping[str, Any],
+    *,
+    include_coverage: bool,
+    include_records: bool,
+    certificate: bool | str = False,
+) -> dict[str, Any]:
+    from . import vector_render_analytic_py as _render
+
+    return _render(
+        _analytic_scene_json(scene),
+        include_coverage=bool(include_coverage),
+        include_records=bool(include_records),
+        certificate=certificate,
+    )
+
+
+def render_analytic(
+    scene: Mapping[str, Any],
+    *,
+    certificate: bool | str = False,
+) -> np.ndarray:
+    """Render an explicitly analytic vector-layer scene to an RGBA snapshot.
+
+    Every layer must set ``quality="analytic"``. This explicit opt-in keeps
+    the existing polygon and feathered-line pipelines as unchanged defaults.
+    Coordinates and stroke widths are in output pixels.
+    """
+
+    result = _render_analytic_details(
+        scene,
+        include_coverage=False,
+        include_records=False,
+        certificate=certificate,
+    )
+    return np.asarray(result["rgba"], dtype=np.uint8)
+
+
+def coverage_report(
+    scene: Mapping[str, Any],
+    *,
+    certificate: bool | str = False,
+) -> dict[str, Any]:
+    """Render an analytic scene and return measured coverage/debug statistics."""
+
+    result = _render_analytic_details(
+        scene,
+        include_coverage=False,
+        include_records=False,
+        certificate=certificate,
+    )
+    report = dict(result["report"])
+    execution_json = report.pop("execution_report_json")
+    report["execution_report"] = json.loads(execution_json)
+    return report
 
 def add_polygons(
     exterior_coords: np.ndarray,
@@ -407,10 +488,56 @@ class VectorScene:
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
-    def render_oit(self, width: int, height: int) -> np.ndarray:
-        """Render collected vectors using weighted blended OIT to an RGBA image."""
+    def render_oit(
+        self,
+        width: int,
+        height: int,
+        *,
+        quality: str = "default",
+        certificate: bool | str = False,
+        cache: str | None = None,
+    ) -> np.ndarray:
+        """Render collected vectors to an RGBA image.
+
+        ``quality="default"`` preserves weighted OIT and its existing
+        feathered-line semantics. ``quality="analytic"`` opts every collected
+        polyline into LIMES's exact analytic stroke coverage path; this
+        collector always emits round caps and round joins.
+        """
+        from ._cache_policy import report_cache_bypass
+        report_cache_bypass(cache, "vector.render_oit")
+        if quality not in {"default", "analytic"}:
+            raise ValueError("quality must be 'default' or 'analytic'")
+        if quality == "analytic":
+            if self._points:
+                raise ValueError("analytic vector coverage does not render points")
+            if not self._polylines:
+                raise ValueError("analytic vector coverage requires at least one polyline")
+            layers = []
+            for index, path in enumerate(self._polylines):
+                layers.append(
+                    {
+                        "name": f"polyline-{index}",
+                        "quality": "analytic",
+                        "fill_rule": "nonzero",
+                        "color": list(self._polyline_rgba[index]),
+                        "polygons": [],
+                        "polylines": [
+                            {
+                                "path": [list(point) for point in path],
+                                "width": self._stroke_width[index],
+                                "cap": "round",
+                                "join": "round",
+                            }
+                        ],
+                    }
+                )
+            return render_analytic(
+                {"width": int(width), "height": int(height), "layers": layers},
+                certificate=certificate,
+            )
         from . import vector_render_oit_py as _render
-        return _render(
+        result = _render(
             int(width), int(height),
             points_xy=self._points or None,
             point_rgba=self._point_rgba or None,
@@ -418,25 +545,72 @@ class VectorScene:
             polylines=self._polylines or None,
             polyline_rgba=self._polyline_rgba or None,
             stroke_width=self._stroke_width or None,
+            certificate=certificate,
+            cache=None,
+        )
+        return result
+
+    def render_snapshot(
+        self,
+        width: int,
+        height: int,
+        *,
+        quality: str = "default",
+        certificate: bool | str = False,
+        cache: str | None = None,
+    ) -> np.ndarray:
+        """Render the vector snapshot through the selected quality path."""
+
+        from ._cache_policy import report_cache_bypass
+        report_cache_bypass(cache, "vector.render_snapshot")
+        return self.render_oit(
+            width,
+            height,
+            quality=quality,
+            certificate=certificate,
+            cache=None,
         )
 
-    def render_pick_map(self, width: int, height: int, base_pick_id: int = 1) -> np.ndarray:
+    def render_pick_map(
+        self,
+        width: int,
+        height: int,
+        base_pick_id: int = 1,
+        *,
+        certificate: bool | str = False,
+        cache: str | None = None,
+    ) -> np.ndarray:
         """Render full R32Uint picking map for the collected vectors."""
+        from ._cache_policy import report_cache_bypass
+        report_cache_bypass(cache, "vector.render_pick_map")
         from . import vector_render_pick_map_py as _pick
-        return _pick(
+        result = _pick(
             int(width), int(height),
             points_xy=self._points or None,
             polylines=self._polylines or None,
             base_pick_id=int(base_pick_id),
+            certificate=certificate,
+            cache=None,
         )
+        return result
 
-    def render_oit_and_pick(self, width: int, height: int, base_pick_id: int = 1) -> tuple[np.ndarray, np.ndarray]:
+    def render_oit_and_pick(
+        self,
+        width: int,
+        height: int,
+        base_pick_id: int = 1,
+        *,
+        certificate: bool | str = False,
+        cache: str | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Render combined OIT RGBA and full pick map in one call.
 
         Returns (rgba: np.ndarray(H,W,4) uint8, picks: np.ndarray(H,W) uint32)
         """
+        from ._cache_policy import report_cache_bypass
+        report_cache_bypass(cache, "vector.render_oit_and_pick")
         from . import vector_render_oit_and_pick_py as _both
-        return _both(
+        result = _both(
             int(width), int(height),
             points_xy=self._points or None,
             point_rgba=self._point_rgba or None,
@@ -445,4 +619,7 @@ class VectorScene:
             polyline_rgba=self._polyline_rgba or None,
             stroke_width=self._stroke_width or None,
             base_pick_id=int(base_pick_id),
+            certificate=certificate,
+            cache=None,
         )
+        return result

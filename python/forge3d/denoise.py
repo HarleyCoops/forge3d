@@ -1,7 +1,7 @@
 # python/forge3d/denoise.py
 # Edge-aware A-trous denoiser guided by albedo/normal/depth; pure NumPy implementation.
 # Provides a minimal, deterministic denoiser for Workstream A5 acceptance and tests.
-# RELEVANT FILES:python/forge3d/path_tracing.py,tests/test_a5_denoise.py,docs/api/denoise.md
+# RELEVANT FILES:python/forge3d/path_tracing.py,tests/test_a5_denoise.py,docs/api/api_reference.rst
 
 from __future__ import annotations
 
@@ -27,6 +27,10 @@ def atrous_denoise(
     sigma_depth: float = 0.5,
 ) -> np.ndarray:
     """A-trous edge-aware denoiser guided by auxiliary features.
+
+    Outside CENSOR's render-certificate scope: a post-hoc filter over an
+    already-rendered (and certified) image — no render executes here, so there
+    is no ``certificate=`` contract.
 
     Args:
         color: float32 array (H, W, 3) in linear space.
@@ -54,7 +58,9 @@ def atrous_denoise(
     if normal is not None:
         if normal.shape != (h, w, 3):
             raise ValueError("normal must match color shape (H, W, 3)")
-        n = _normalize(normal.astype(np.float32, copy=False))
+        guide = normal.astype(np.float32, copy=False)
+        surface = np.isfinite(guide).all(axis=-1) & (np.linalg.norm(guide, axis=-1) > 0)
+        n = _normalize(np.where(surface[..., None], guide, 0))
     else:
         n = None
 
@@ -105,6 +111,9 @@ def atrous_denoise(
                     cos_ang = np.clip(np.sum(nn * n, axis=-1, keepdims=True), -1.0, 1.0)
                     ang = np.arccos(cos_ang)
                     w_ij *= np.exp(- (ang * ang) / (2.0 * (sigma_normal ** 2) + 1e-8))
+                    # A zero/undefined normal denotes no surface. Do not mix
+                    # sky into a surface neighbourhood or denoise sky itself.
+                    w_ij *= _shift(surface[..., None], oy, ox)
 
                 # Depth difference
                 if d is not None:
@@ -115,6 +124,8 @@ def atrous_denoise(
                 wsum += w_ij
 
         out = accum / np.maximum(wsum, 1e-8)
+        if n is not None:
+            out = np.where(surface[..., None], out, c)
         step *= 2
 
     return out.astype(np.float32, copy=False)

@@ -6,7 +6,1154 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [1.53.0]
+
 ### Added
+
+- CONTINUA adds opt-in checkpoint and resume for native terrain accumulation, including progress controls and validated reuse of completed or partially rendered poster tiles. Per-render certificate export retains the originating render's attribution during nested and concurrent work. [#317](https://github.com/milos-agathon/forge3d/pull/317)
+- LITTERA shares compiled glyph placement, rotation and halos between native labels and `MapScene.label_svg()`. Compiled label plans round-trip to byte-identical SVG. The RGBA atlas is opt-in, and the hosted CPU shaping comparison covers the pinned 221-case corpus on Linux, macOS and Windows. [#309](https://github.com/milos-agathon/forge3d/pull/309)
+- C01 adds geospatial material authoring for terrain and aligned raster and vector layers, with material controls and native offscreen output. See the [geospatial materials guide](docs/guides/geospatial_materials.md) and [#308](https://github.com/milos-agathon/forge3d/pull/308).
+- ARGUS audits numbered source PNGs and CHRONOS manifests for temporal and localized film defects. Declared cuts and holds guide the analysis. It retains single-frame shots, reports missing frame numbers, and writes deterministic JSON and evidence PNGs while preserving source manifests and frames. [#334](https://github.com/milos-agathon/forge3d/pull/334)
+- EXTREMA inspects source DEM validity and elevations for voids, spikes, striping, seams, quantization and flat fills. Preparation recipes can declare localized repairs, record changed cells and statistics, and replay the same operations. The existing `forge3d.io.fill_nodata` continues to return an array. [#332](https://github.com/milos-agathon/forge3d/pull/332)
+- CATEGORIA adds opt-in `display_sampling="area_majority"` for categorical rasters. Priority classes and minimum coverage apply to source-area votes, and the renderer selects integer class IDs before looking up palette colours. Supported paths include resident MapScene, viewer, streamed terrain and traced albedo. Nearest sampling remains the default. Resident, streamed and traced certificates record the sampling rule. Viewer snapshots retain their certificate exclusion. [#336](https://github.com/milos-agathon/forge3d/pull/336)
+- ALPHA adds opt-in `compositing_mode="linear_light"` for MapScene and ordered rendering. Set `FORGE3D_VIEWER_COMPOSITING_MODE=linear_light` when launching the viewer. Supported transparent layers use premultiplied linear-light composition and resampling. Legacy compositing remains the default. See the [composition guide](docs/guides/ordered_map_composition.md) and [#335](https://github.com/milos-agathon/forge3d/pull/335).
+
+### Changed
+
+- C01 uses the same native 3D buildings at one sample, during offline accumulation and in HDR output. Multisample/HDR building size, shape and brightness therefore change from the former post-tonemap composite. HDR now retains building radiance. Milos accepted this compatibility change. See [C01 release notes](docs/guides/c01_release_notes.md).
+- MapScene retains its fixed `msaa_samples=1` and `render_scale=1.0` behavior. Recipe `lighting.settings["cli_params"]` sampling keys remain stored but are ignored with a `UserWarning`, including when explicitly set to the default values. Provenance remains supported under its existing one-shot contract. Direct renderer sampling controls are unchanged.
+
+### Deprecated
+
+- `SamplingSettings.address_u`, `address_v` and `address_w` have no effect and are retained for source/serialized compatibility until a future release. Non-default values (`ClampToEdge` or `MirrorRepeat`, compared with the historical `Repeat` default) emit `DeprecationWarning` on construction or assignment. Frame resolves always clamp. These fields leave material texture tiling unchanged.
+
+### Fixed
+
+- VACUUM preserves explicit GeoTIFF masks and file nodata rules at source precision through band and window reads, warping, terrain derivatives and GPU rendering. It protects valid values from nodata marker collisions during Float32 conversion. [#330](https://github.com/milos-agathon/forge3d/pull/330)
+- MapScene anchors building footprints and physical heights to the terrain grid, including projected, geographic and rotated grids. Screen-space depth uses the native elevation frame, and file-backed metadata resolves CRS, affine and dimensions independently. [#313](https://github.com/milos-agathon/forge3d/pull/313)
+- CONCORDIA respects VACUUM's nodata support when sampling the terrain for shared-frame ambient occlusion. [#337](https://github.com/milos-agathon/forge3d/pull/337)
+- MapScene uses its established sample-space camera when in-memory terrain supplies bounds for layout without a registered grid or a measured span. This preserves the framing of labels, point clouds, tiles and local building meshes. CRS-declared building footprints still use the metric terrain frame. [#339](https://github.com/milos-agathon/forge3d/pull/339) · [#342](https://github.com/milos-agathon/forge3d/pull/342)
+- OBLIQUA restores the material fallback for each masked albedo texel before bilinear interpolation. VACUUM terrain coverage retains its separate geometry mask and its ray and viewer checks now run in the required physical lane. [#341](https://github.com/milos-agathon/forge3d/pull/341)
+- The viewer shader validation uses the same assembled shader as the renderer. The text dependency audit runs on Python 3.10 with pytest's existing TOML parser. [#338](https://github.com/milos-agathon/forge3d/pull/338)
+- Scaled terrain beauty/AOV resolves clamp frame edges instead of wrapping colour from the opposite edge. Material texture tiling and unscaled standard recipe images are unchanged. This also prevents opposite-edge scatter leakage into denoiser guides.
+
+### Platform and backend evidence
+
+- The anchoring, thematic raster, and compositing checks for this release used an NVIDIA GeForce RTX 3070 with Vulkan driver 610.60 on Windows. Qualification for other physical adapters and backends remains open.
+- C01 F6 performance qualification remains open. Earlier timing runs shared the host with other work, and pass-scoped hardware texture-fetch counts are still pending.
+
+## [1.52.0]
+
+### Added
+
+- Set `camera_mode="mesh:zup:dem"` (or `"mesh:dem"` for the legacy orbit) to render a [terrain mesh at DEM resolution](docs/terrain/dem-mesh.md). Each axis follows its own source samples, and a singleton axis repeats its sample. Beauty, AOV, offline accumulation, planar reflections, shadows, and physical water traversal use the selected grid.
+- The default camera stays `screen`, and existing mesh modes retain their fixed grids. Large DEMs increase GPU geometry work. A 3000 × 3000 DEM uses about 18 million triangles in this mode, compared with about 522,000 in the default mesh. Local rendering and default-output comparisons ran on Windows Vulkan with a physical NVIDIA GeForce RTX 3070.
+- [Raster registration](docs/guides/raster_registration.md) carries pixel-is-area and pixel-is-point through reading, preparation, and export. The viewer, MapScene, and traced terrain place drapes and vectors on the terrain's sample grid. Combining different registrations requires an explicit conversion. GeoTIFF output records the registration of the exported pixels.
+
+## [1.51.1]
+
+### Fixed
+
+- CI and release wheel builds use the reviewed Rust 1.97.1 toolchain, avoiding the macOS `objc2` compilation failure under newer runner defaults. The 1.51.0 tag remains available; its package publication did not complete.
+- Cached scene sequences check frozen label acceptance without copying complete label plans. Public plan reads still return detached values, and cache keys and rendered pixels retain the same inputs.
+
+## [1.51.0]
+
+### Added
+
+- [AUTOCHIRON terrain shot planning](docs/api/cinema.md) plans reveal, orbit, flyover, and straight dolly shots around static subjects on a declared heightfield. Bake the plan into a native camera animation for the interactive viewer, or save canonical JSON and revalidate a replay against the same terrain.
+- Planning checks terrain clearance, visibility, framing, speed, and jerk, including physical GPU terrain traces of the baked camera. Infeasible shots report the binding constraint. The viewer reference targets physical NVIDIA Vulkan. The solved spline has C2 joins, while playback uses the existing cubic with possible acceleration jumps. Saved reports require revalidation when used as evidence.
+
+## [1.50.0]
+
+### Added
+- Measured terrain transects sample a declared WGS 84 geodesic across a DEM and produce a linked map/profile PNG and CSV/JSON. Samples retain signed source heights and declared vertical reference, with missing values shown as gaps. This delivery covers stills (#306).
+- Fixed-camera observation maps compile prepared GeoTIFFs and timestamped vector events into CHRONOS frames with QA masks, source and age captions, indexed rendering, and replay. Observation frames use the MapScene furniture cache bypass (#304).
+- GPU-resident normalized-difference recipes classify two registered binary32 rasters with a validity mask and fixed thresholds. Threshold edits reuse GPU inputs and normalized values. The native terrain PNG route provides matching legends, samples, counts, and explicit raster export. It requires a physical GPU and a matching terrain grid. Local render evidence covers NVIDIA Vulkan. Scene caching, provenance, and signed certificates are outside this route (#307).
+
+## [1.49.0]
+
+### Added
+- An opt-in per-axis terrain mesh grid cap for the interactive viewer. Set `FORGE3D_VIEWER_MAX_TERRAIN_GRID` to preserve more detail from rectangular DEMs (#299).
+- Subject-led terrain flyovers with feature-ID binding, clearance and framing checks, and a reproducible Unreal Sequencer and Movie Render Queue handoff (#300).
+- `ValueFaithfulRasterBinding` for prepared count rasters. A single declaration controls statistical relief, fixed colours, coverage, and a linked top-down inset. The corrected CBS Amsterdam example includes a plate and flyover (#302).
+- An offline semantic-scale workflow for routes, landmarks, and a north-up locator. It freezes scale decisions before CHRONOS renders and preserves orientation when detail is unavailable (#301).
+
+### Fixed
+- A terrain-aware near plane reduces depth fighting in long-lens viewer shots and is shared by onscreen and offscreen terrain effects (#299).
+- Viewer shadow cascades use the frame projection when fitting cast shadows, preserving PCF and EVSM with the terrain-aware near plane.
+
+## [1.48.0] - 2026-11-09
+
+### Added
+- Linked plan-view PNG publications from `PublicationRecipe` (#285), with native map frames, classification-derived legends, viewport locators, qualified geographic scale, cache-aware extent series and a real CBS population example.
+- Reusable publication layouts with linked inset maps, subject and declared-time series, and flat-terrain perspective views with camera-ground-footprint locators. Explicit CHRONOS camera sequences retain matching title/end PNGs and moving furniture; perspective scale bars are omitted. Output support and unsupported PDF, SVG, editable-text and print-colour routes are declared per route.
+- A minimal C04 observation-selection module with timezone-aware acquisition/validity rules, explicit hold or no-data policies, visible time/age captions and retained selection tables. C04 and C06 remain partial pending their remaining acceptance and production qualification.
+
+### Fixed
+- The interactive viewer renders EPSG:4326 and other degree-based Earth-geographic DEMs (#289). It scales the horizontal footprint to local metres from the north-west corner using WGS84 at the footprint centre.
+- The interactive viewer's default (non-PBR) terrain shader draws heights in metres again, matching the PBR and shadow passes (#289). Since 1.33.1 it drew relief at 0.1% of the terrain width, so terrain looked flat. Scenes tuned with `set_z_scale` on the default shader will look taller.
+- Rainier viewer snippets in the README and docs use camera and z-scale values in metres.
+- SPLAT-FUSED: an HDRI `env_map` sky no longer renders as visible blocks. The background interpolates between texels, and the source is kept up to 4096 texels wide instead of 1024. Lighting and the default analytic sky are unchanged. A 4096-wide sky uses 134 MB of the 512 MiB render budget, so large frames may need a smaller `tile`.
+- `ScaleBar` labels distances below one kilometre in metres even with `units="km"`, so a 500-metre bar reads `500 m` instead of `0.5 km` (#285).
+- Simple MapScene legends use declared colours, accept existing `color` entries and reject overflow instead of silently dropping entries. Automatic scale bars reject unsupported views and implausible CRS bounds while allowing ordinary national extents; the approved furniture fixture separates its legend and scale bar and declares its bounds CRS correctly.
+- Deterministic native rendering requests CONCORDIA's eight bind groups, reads TAA depth without optional float32 filtering and rejects visibility rendering when primitive-index support is unavailable. Terrain pages without accepted labels no longer load the legacy text compositor.
+
+## [1.47.1] - 2026-11-01
+
+### Fixed
+- NEPHELE directional transport now submits froxel work in tiles, so its longest GPU submission on the 1500-square Gore Range DEM falls from about 1.7 s to 144 ms against the 2 s Windows watchdog on an RTX 3070. Rendered output is byte-identical; the first frame on that DEM takes about 36% longer (68 s to 92 s) and cached frames are unchanged.
+
+## [1.47.0] - 2026-10-30
+
+### Added
+- NEPHELE participating media coupled to terrain (#172). `forge3d.media.Medium` validates one canonical medium (RGB absorption and scattering, density, isotropic or Henyey-Greenstein phase) that the reference path tracer and real-time terrain rendering share; `Medium.grid3d` describes a bounded heterogeneous density grid.
+- `forge3d.media.render_volumetric_reference` path-traces a medium over a heightmap as the reference the real-time path is measured against.
+- `TerrainRenderParams.media` attaches a medium to terrain renders (`None` keeps the previous path), with transmittance, in-scatter, cloud-shadow and optical-depth AOVs and capture diagnostics.
+- `terrain_shading_model="lambert_physical"` opts terrain into physically based Lambert shading; `"stylized"` remains the default.
+- `ViewerHandle.set_media(...)` attaches or removes a medium in the interactive viewer, with uniform ambient sky radiance and a configurable froxel depth-slice count.
+- SPLAT-FUSED: `render_fused` and `render_fused_sequence` take an equirect HDRI as the sky (`env_map`: `.hdr`, `.rgbe` or `.exr`), rotated about +y by `env_rotation_deg`, in place of the analytic Hosek-Wilkie sky. An environment with no upper-hemisphere radiance is refused (#255).
+- SPLAT-FUSED: both entry points take an in-memory point cloud (`point_positions`, `(N, 3)` world coordinates, with optional `point_colors`, `(N, 3)` uint8 sRGB), so a derived cloud needs no COPC file (#255).
+- `examples/splat_fused_map.py` renders a SPLAT-FUSED map sheet (terrain, splats and LiDAR from one DEM or from the offline fixture) with an HDRI sky, aerial fog, a legend, scale bar, north arrow, optional AOV insets and a signed certificate; the sheet is byte-identical across reruns with the same seed. See "Map-sheet example" in `docs/splat-fused.md` (#255).
+
+### Changed
+- NEPHELE's G4b reference now uses the open-surface full-transport estimate of 0.02187741965233074 with a ±20% tolerance, approved by Milos on 2026-10-22. The medium exists on both sides of the open terrain surface; terrain blocks light only when a ray crosses that surface, with the same medium domain in both ablation arms.
+- NEPHELE directional multiple scattering solves to an exact fixed point of the stored f16 values, with no order cap. This is expensive: on the original 1500×1500 Gore Range DEM at 1920×1080, an RTX 3070 using Vulkan took 76.151 s for the first completed frame and 328.481 ms for an unchanged frame. These are individual observations, including output readback. The full directional solve reruns whenever the camera changes, and on every frame with a live rendered sky. Camera-move latency for density-grid media has not been measured; unchanged-frame timing does not describe the cost of moving the camera. Milos accepted this performance limitation for integration.
+- Viewer volumetric density volumes reject unknown presets instead of silently rendering `valley_fog`; use `valley_fog`, `plume` or `localized_haze`.
+- SPLAT-FUSED: `fog_density` now also applies aerial perspective at the primary hit (`L·T + env·(1−T)`), not only along sun rays, so renders with fog look hazier with distance than before. With `fog_density=0` the output is byte-identical to before (#255).
+- SPLAT-FUSED: the signed render certificate now records the render, not only the scene: frame size, tile, sky, environment map (basename and SHA256 of its bytes, never its path) and rotation, plus each view's camera, sun, exposure and seed. `render_fused_sequence` records the same scene inputs as `render_fused`. Certificates of existing renders change accordingly (#255).
+
+### Fixed
+- NEPHELE directional transport submits each dispatch separately, so first-frame solves on large terrain no longer lose the GPU device to the 2 s Windows watchdog (seen on a 1500-square DEM with an RTX 3070).
+- NEPHELE checks convergence using the packed f16 bits actually stored, including overflow and monotonicity checks, so rounding cannot keep an already converged solve running.
+- Terrain AOV rendering follows the compiled pass order, including directional media injection before terrain shading when the graph requires it.
+- External media inputs and previous-frame history now have content and producer identities in the render cache, preventing missing-input errors and stale media reuse.
+- NEPHELE render certificates identify the registered shader modules used by each pass, rather than their pipeline labels.
+- Slow GPUs, such as software Vulkan on hosted Linux, no longer crash when one submission takes longer than 5 seconds. Waits for all GPU work in the native library now last until the device has really finished; on the GL backend they keep wgpu's own wait, because GL defers freeing objects still in use. Some waits are unchanged: waits for one specific submission in the vector code and the fence tracker (`src/core/fence_tracker.rs`), the frozen offline reference/hybrid path-tracer sources, the `policies` benchmark binary (`bench/upload_policies/policies.rs`), and three resource-tracker unit tests. Previously, wgpu 0.19's `Maintain::Wait` gave up after 5 seconds and then freed command buffers and buffers the device was still using.
+- The Radiance `.hdr` loader honours the `+Y` orientation and flips bottom-to-top files back, which were previously upside down (this affects IBL as well as SPLAT-FUSED). A resolution line with neither `-Y` nor `+Y` is refused instead of guessed at (#255).
+
+## [1.46.0] - 2026-10-29
+
+### Added
+- MapScene native terrain effects and refreshed production render certificates (#272, #273).
+- Content-addressed render caching with packed storage, fresh-process reuse, and cache integrity controls (#274).
+
+### Fixed
+- Validate tile and point-cloud inputs, animation times, style filters, mesh and building geometry, raster alignment, F3DZ page coordinates, and MapScene bundle/cache identities (#263–#271).
+- Restore raster diagnostics, propagate missing native terrain-frame errors, and correct GIS exports and CRS capability refresh behavior (#275).
+
+### Changed
+- Run the full Windows Python acceptance matrix on a verified physical NVIDIA/Vulkan adapter while retaining Python 3.10–3.13 and the existing required test coverage (#275).
+- The fresh-process ANAMNESIS acceptance gate requires 10× cold-to-incremental speedup (measured 11.7–14.3×); same-process gates keep 20×, and the fresh-process 20× target moves to 1.47.
+- Cache storage uses schema v2; older cache entries are misses and are recomputed. Reuse requires matching backend and device profiles; cross-backend reuse is not qualified (#274).
+
+## [1.45.0] - 2026-10-19
+
+### Added
+- Reusable local data-to-scene preparation: `PreparationRecipe` declares each input's CRS, height units/datum, nodata and resampling once; `prepare_scene` warps elevation, categorical, count, imagery, vector and observation inputs onto one target grid without resampling counts or class IDs, refuses unsupported datum conversions such as NAP/LN02, and records operations, coverage and checkpoint residuals. `PreparedScene` saves hash-checked snapshots reusable without the original sources and writes coverage previews, registered viewer assets and `MapScene` scenes whose display rasters drape on the terrain. Failures, including malformed recipes and existing outputs, are structured `PreparationError` diagnostics. CLI: `examples/prepare_scene.py`; guides: data-to-scene and C05 real data (#257).
+- Optional single-extent Unreal Landscape packages: `export_landscape` writes a 16-bit heightmap with a declared reconstruction formula and quantization bound, one mask per land-cover class, a geographic sidecar and complete manual import settings; `verify_landscape_import` compares measured Editor vertices with the package (#257).
+- `forge3d.mesh.build_bvh_cpu` runs the real Rust median-split BVH builder and reports measured node, leaf, depth and memory values with the packed node array and triangle order; `forge3d.mesh.upload_mesh` allocates tracked GPU buffers through the path-tracing mesh atlas. Mesh, index, triangle-order and node-layout inputs are validated (#245).
+
+### Changed
+- Viewer manual and observed sky lighting share one internal state owner; partial terrain sun edits restore the unscaled daylight base instead of inheriting moon-dimmed intensity (#252).
+
+### Removed
+- `forge3d.get_device()` and its `MockDevice`/`MockVirtualTexture` fallbacks are gone. No native `get_device` symbol ever existed, so the function always returned a fabricated CPU device; `device_probe()`, `enumerate_adapters()` and `engine_info()` report the real adapter instead. `forge3d.io.upload_dem_to_gpu()` and the `DEMData.texture_view` field are also removed: the function called a non-existent `_gpu.device()` and always raised `AttributeError`, and the field was never read. (#246)
+- `path_tracing::mesh::upload_mesh_and_bvh` is removed. It had no caller and wrote 40-byte `BvhNode` records into a buffer that the wavefront shaders read at a 48-byte stride; `build_mesh_atlas` is the correct upload path. `path_tracing::mesh::{create_mesh_bind_group, create_mesh_bind_group_layout}` are also removed: neither had a caller, and `compute/setup.rs` builds the group-1 layout it needs inline. `GpuMesh` stays for now: its `triangle_density` holds two of the frozen world-coordinate f32 narrowing sites, so removing the type requires an owner-approved inventory update. (#246)
+
+### Fixed
+- Large terrain posters synchronize accumulation frames to avoid intermittent device loss on NVIDIA Vulkan, preserving tile sizes, sample counts and convergence checks.
+- MapScene GeoTIFF raster overlays only 1, 3 or 4 pixels wide keep their band order instead of being misread as band-last arrays (#257).
+- `ViewerHandle.set_sun(azimuth_deg, elevation_deg)` keeps the previous sun intensity when none is given; non-finite manual sun inputs are rejected before changing viewer state, and scene-review presets keep sky, lit meshes and terrain lighting in sync (#250).
+- COG disk-cache file names use a deterministic SHA-256 source prefix that is stable across Rust toolchains and processes, and truncated or corrupted cached ranges are rejected (#250, #256).
+
+## [1.44.0] - 2026-10-15
+
+### Added
+- Opt-in physical terrain water optics accept caller-provided surface heights, Z-up normals, linear RGB colour and roughness. Water uses Fresnel sky/local terrain reflection, sun glint and terrain shadows; omitting optics preserves the existing procedural water appearance (#233).
+
+### Changed
+- Share internal ownership of compiled map plans, flythrough preparation, GPU readback/timing, offline accumulation, terrain tile scheduling and viewer render targets. Viewer resize replaces the affected targets together; scene picking assembles all sources before selection.
+
+### Removed
+- `CompressedImage::from_ktx2`, `from_ktx2_data`, `from_dds` and `from_dds_data` have been removed. They had no callers and always failed with a `format_unsupported` degradation, while the remaining KTX2 container loader lives in `src/loaders/ktx2`. KTX2 container loading is now owned solely by that loader, which gains round-trip, sRGB-mapping, malformed-input and unsupported-supercompression tests. DDS remains unimplemented and no longer advertises a public entry point.
+- `loaders::ktx2::BasisTranscoder`, `Ktx2Loader::with_target_formats`, the zero-block `compress_etc2_rgb`/`compress_etc2_rgba` placeholders, and the no-op `generate_mip_levels` stub have been removed. `compress_rgba_to_format` now wires `Bc4RUnorm` to the real `bc4::encode_channel` codec, and refuses ETC2, unencoded formats, and unimplemented multi-mip uploads loudly with structured degradations instead of fabricating zeroed blocks or leaving GPU mip levels uninitialized.
+
+### Fixed
+- GPU frame and timing readback wait for completed mappings, avoiding premature fence retirement when Metal work exceeds wgpu 0.19's internal blocking-wait timeout.
+- Package the DEM detail-normal encoder so P6 generation works from installed wheels; retain the source-tree encoder CLI and its path conventions.
+- DEM detail-normal maps are decoded, uploaded and sampled by native terrain rendering. CLI/JSON settings, row orientation and distance fade controls reach the renderer; zero strength preserves existing output (#224).
+- Terrain upload no longer computes an unused full-resolution CPU coarse-AO texture. Explicit AO consumers and debug mode 28 retain their existing computation (#225).
+- Restore thematic-raster validation helper imports after the compiled-plan ownership refactor, retain OBLIQUA camera-wrapper assertions against the shared native lookup, and isolate the Windows viewport test's event loop from other viewer fixtures.
+- Texture accounting and transfers share one internal layout module. Public format-based size estimates now use format block geometry: R16Unorm/Snorm use 2 bytes per texel (previously 4), Rgba16Unorm/Snorm use 8 (previously 4), Stencil8 uses 1 (previously 4), and ASTC uses each format's actual block dimensions (previously always 4×4). For example, a 13×11 ASTC B12x12 level now counts 32 bytes instead of 192. Descriptor-based accounting and ledger budget enforcement are unchanged; resident sizes remain estimates of allocation bytes, without driver overhead.
+- `CompressedImage::calculate_gpu_size` uses format geometry for formats absent from the registry instead of an RGBA8 fallback. A 13×11 ASTC B8x5 image with three mips now counts 128 bytes instead of 716. Caller-constructed `TextureFormatInfo` records retain sizing from their own layout fields.
+- HDR uploads accept tight rows of any valid width; queue writes do not require encoder-copy row padding. Their existing budget check now rejects already-over-budget usage without subtraction underflow. Height textures retain their existing allocation ceiling, using the registry's shared budget constant.
+- KTX2 loading maps `vkFormat` codes to the correct wgpu formats. Previously BC2 loaded as BC3, BC7 as BC6H, ETC2 RGB as BC7 and ASTC 6x5 as ETC2 RGB, so those textures were decoded as the wrong format. The table now covers the core BC1–BC7, ETC2/EAC, ASTC LDR and 8-bit RGBA/BGRA codes, unknown codes are still rejected, and `CompressedImage::is_srgb` follows the mapped format.
+
+## [1.43.0] - 2026-10-12
+### Compatibility
+- CHRONOS labels now fade in and out over 8 frames instead of 256, so compiled frames, pixel hashes and cache keys for flythroughs with labels change. Pass `label_fade_frames=256` to `render_flythrough` to keep the old fade.
+- SUTURA raster imagery now contributes terrain albedo before lighting, rather than being pasted over the finished frame. Terrain-raster scenes therefore have a new shaded look; their committed references have been refreshed.
+
+### Added
+- SUTURA 3D overlays: terrain-UV raster draping and vectors projected through the terrain camera, with terrain occlusion and perspective-aware world widths (#209).
+- Ordered multipass `MapScene` composition: `RenderPassSpec` / `RenderPassInput` passes with blend modes, opacity and sRGB-correct alpha, saved in version 4 composition bundles that `MapScene.load_bundle` reads. Scenes without passes still write and read version 3 bundles unchanged (#220).
+- `forge3d.chronos.render_flythrough(label_fade_frames=...)` sets how many frames a label takes to fade in and out. The value is recorded in each compiled frame and covered by its hashes. With the old fixed 256-frame fade, labels that entered or left a short shot stayed faint for most of it (#222).
+- Opt-in world labels through `LabelLayer(metadata={"coordinate_space": "world"})`. Their anchors and geometry follow the terrain camera; existing screen-coordinate labels keep their behavior.
+
+### Changed
+- Refreshed the terrain-raster reference images for terrain-albedo draping.
+- Added the single-rebase, world-coordinate f32, and anchoring-boundary gates to the fast PR contract lane.
+
+### Fixed
+- Line and curved labels now space glyphs by their advances. Produced glyph origins were glyph centres, so each glyph was drawn half its own advance late ("Si lver Ri ver"). Produced candidate bounds now reserve each glyph's rotated font line box, using the `font_metrics` (units per em, ascender, descender) that `ShapedText.to_dict()` now reports, and `layout_label_candidates` accepts optional `ascent`/`descent` in em.
+- MSDF text takes each atlas texel's median before bilinear filtering, so single-channel values in glyph padding no longer draw stray halo beside glyphs.
+- Renewed four expired hardware-adapter `tests/UNRUN.toml` exemptions to 2026-11-10 (owner-approved).
+- Require completed green full CI on the exact release SHA before every publish job; narrower manual acceptance scopes cannot qualify. Explicit dry runs only build/test artifacts, and same-HEAD full CI dispatches now pass candidate materialization.
+- Record missing optional Metal hardware as an explicit ABSENT diagnostic, without running GPU controls or failing the job; genuine probe errors remain failures and the diagnostic remains outside Full Acceptance.
+- Keep GPU-heavy globe constructor checks in physical ORBIS acceptance while the hosted Windows software-adapter lane records explicit omissions. Full Python jobs retain their 35-minute timeout and save per-test timings, skip reasons and JUnit evidence.
+- Route D02 physical raster-style tests to required zero-skip NVIDIA acceptance with unchanged adapter and pixel assertions. Linux/Windows software-adapter Python matrices record their three-case deselection and reason in a notice and job summary; macOS retains the tests and Full Acceptance requires D02 hardware execution.
+- Refresh the ORBIS Rainier NVIDIA Vulkan golden after the stable render drift that appeared between `452fadd3` and `3a6ec9f8`, most likely from the deterministic ORBIS arithmetic barriers in `026dc54f`. The gated ORBIS test was not part of that commit's byte-identity check; this was not GPU-bisected and PR #201 is not excluded. Owner-approved pixels; SSIM 0.995 and mean-difference 2.0 gates are unchanged.
+- `tests/test_m06_single_rebase_contract.py` re-freezes the viewer `Anchor` inventory with the three SPLAT-FUSED sites that landed in 1.41.0 without a ledger entry, so the fail-closed coordinate-safety gate was red on `main`: `src/splat/load.rs::read_chunk` (3DGS PLY reader, zero-origin scene frame) and `src/splat/stream.rs::PointCloudFrame::anchor` (COPC/LiDAR frame with a caller-supplied georeferenced origin). Both are stand-alone splat readers, not viewer anchor mutations.
+- Unsupported styled raster combinations now report a structured route diagnostic for each affected layer during validation, before rendering.
+- Curved labels now emit screen-space glyph rotations in radians and reserve their rotated screen bounds, keeping text such as “Silver River” upright along its path.
+
+## [1.42.0] - 2026-10-06
+### Added
+- Population and thematic rasters through public `MapScene` styles: `RasterHeightSurfaceStyle` turns population values into a continuous native height/shade surface, `CategoricalRasterStyle` maps class IDs to colours and class legends, and `BivariateRasterStyle` classifies two aligned rasters into a 3×3 palette with labelled axes. A thematic overlay can colour a population height surface. Units, nodata masks and bin-boundary semantics remain explicit; styled scenes retain canonical bundle round trips. Existing unstyled defaults and serialization are preserved. See `docs/guides/thematic_raster_styles.md` and `examples/mapscene_thematic_rasters.py`. (#210)
+
+### Changed
+- Bumped the package and PyPI version to `1.42.0`.
+
+### Fixed
+- Corrected the release version for population and thematic styles, which were initially published under the existing `1.41.0` entry. Restored that entry's original date and contents; the published `1.41.0` tag and package files are unchanged.
+
+## [1.41.0] - 2026-10-04
+### Added
+- SPLAT-FUSED: `forge3d.render_fused` path-traces 3D Gaussian splats, a COPC LiDAR point cloud and DEM terrain in one ReSTIR pass, so each representation shadows the others: a splat-captured tree shadows the terrain, a ridge shadows the splats and the LiDAR. `forge3d.load_gaussian_splats` reads 3DGS `.ply` files into a `GaussianSplatCloud`. Behind the new `splat-fusion` Cargo feature, which the wheel enables. See `docs/splat-fused.md`.
+- SPLAT-FUSED: splats and points are paged from disk into a fixed GPU pool on demand, so scene size is not limited by GPU memory. The acceptance scene holds 1.0 billion primitives and renders with a tracked peak of about 131 MiB against the 512 MiB budget. `forge3d.splat.build_splat_page_store` converts a `.ply` of any size to a page store.
+- SPLAT-FUSED: on the NVIDIA Vulkan lane the fused shadows are compared with an AEQUITAS path-traced reference (`forge3d.splat.render_fused_reference`); shadow IoU must exceed 0.9 for splat-on-terrain, LiDAR-on-terrain, terrain-on-splat and terrain-on-LiDAR. Adds `tests/golden/splat_fusion/fused_fixture.png`.
+- SPLAT-FUSED: `render_fused` renders in seamless tiles (`tile=(w, h)`; default up to one megapixel per tile), so per-pixel GPU memory no longer grows with the output size: a 1920x1080 frame renders in 471 MiB, and 1080p or 4K at 960x540 tiles peaks exactly where a single 960x540 render does. A tiled render equals the single-tile render bit for bit. Without `return_aovs` the AOV targets are not allocated. Fused renders now always use self-only spatial ReSTIR reuse, so soft shadow edges are slightly grainier at low sample counts.
+- SPLAT-FUSED: terrain can be coloured with an 8-bit sRGB map (`FusedTerrain(albedo_map=..., albedo_sampling=...)`, 4 bytes per cell).
+- SPLAT-FUSED: terrain is shaded with interpolated vertex normals that are continuous across DEM cells (`terrain_smooth_normals=True`), removing the cell-edge streaks on steep cliffs; `False` restores the per-cell normal.
+- SPLAT-FUSED: LiDAR returns on planar neighbourhoods (ground, roofs, walls) are rendered as oriented discs (`lidar_surfels=True`), so ground and roof LiDAR no longer shadows itself at low sun (Mount St. Helens crater at 22 degrees: LiDAR radiance +8 to +25 %). Tree canopies stay dark: that is the canopy shadowing itself, which surfels do not change.
+- SPLAT-FUSED: `render_fused` takes the self-shadow bias (`splat_self_bias_sigmas`, `lidar_self_bias_radii`) and returns the `self_bias` AOV.
+- SPLAT-FUSED: `GaussianSplatCloud.transformed(scale, rotation, translation)` places a splat capture in the scene frame.
+- SPLAT-FUSED: `forge3d.render_fused_sequence` renders several views (`FusedView`) of one scene with one compiled kernel, one residency pool and one terrain upload, so a fly-through or sun sweep neither re-streams pages nor copies or rebuilds the terrain per view.
+- SPLAT-FUSED: the terrain min-max pyramid is stored as conservative half floats, halving terrain memory (89.5 MB to 44.7 MB for a 1250x2500 DEM) without changing any output bit.
+- SPLAT-FUSED: COPC octree nodes smaller than half a page share pages (12,959 to 1,228 pages for the Lauterbrunnen swath at capacity 2700).
+
+### Fixed
+- COPC files report their header bounds correctly: the reader took the Y and Z minimum/maximum from the wrong LAS 1.4 header offsets.
+- The PROMETHEUS terrain reference no longer fails its runtime contract check when exposure, sun intensity, sun color or environment intensity is extreme. The renderer clamps these to the binary16 range so they cannot blacken the image; the contract check now compares against those clamped, uploaded values instead of the raw request.
+- ORBIS globe LOD: the GPU and the CPU fallback now select the same planetary tiles and LODs on every adapter. In globe mode the CPU decides each tile's horizon visibility, camera distance and LOD once, and the shader reads those values instead of evaluating `acos`/`cos`/`tan`, whose precision varies by adapter (on WARP `acos` differed from Rust by 136 ULP, so hosted Windows kept a tile the CPU culled). The globe frustum test uses only `det_*`-pinned adds, multiplies and compares, mirrored exactly by the CPU. Flat mode is unchanged. Owner decision, 2026-10-02.
+- CI: the ORBIS wasm lane now reaches and runs its test. It sets `FORGE3D_NO_BOOTSTRAP=1`, so the test `conftest.py` no longer imports `forge3d` (and numpy) before the test starts, and the wasm32 build compiles again (the browser `RenderError` stub lacked `Budget` and `Display`).
+
+### Changed
+- Bumped the package and PyPI version to `1.41.0`.
+- AETHER's spectral closure (DeltaE2000 < 2 at all 189 sky samples, terrain saturation falloff within 10%, and the GPU sunset golden) now runs on the physical NVIDIA Vulkan CI runner and is required for full acceptance. Hosted CI has no physical Metal adapter, so the Metal-only gate never ran there. Thresholds are unchanged; Metal remains supported. Adds `tests/golden/atmosphere/aether_gpu_sunset_sweep.nvidia-vulkan.png`. Owner decision, 2026-10-01.
+- CI: AETHER's offline-bake tests now run even when the preceding workspace `cargo test` step fails.
+
+## [1.40.1] - 2026-10-01
+### Changed
+- Bumped the package and PyPI version to `1.40.1`.
+
+### Fixed
+- Terrain hillshade now follows the sun in every camera mode, including the default 2D `MapScene` view. The shader built its shading normal in a Y-up frame but dotted it with a Z-up sun and view vector, so south-facing slopes were always lit and north-facing slopes always dark. The normal AOV keeps its published frame. (#196)
+- 3D `MapScene` views are no longer mirrored north-south, and `OrbitCamera.target` reaches the renderer instead of every 3D camera orbiting the tile centre. (#196)
+
+### Compatibility
+- Terrain renders differ from 1.40.0 wherever hillshade is visible: slopes facing the sun are lit and slopes facing away are dark. A `MapScene` compass sun azimuth (0 = north, 90 = east) is now honoured in every camera mode. On the ORBIS globe, slope edge lighting is now measured against the geodetic up, so globe ground renders slightly darker. The affected NVIDIA terrain and ORBIS goldens are re-rendered; canonical recipe goldens and certificates are pending an owner decision. (#196)
+- 3D `MapScene` camera modes render north-up: `MapScene` adds the native `north` option to every Z-up camera mode, and `camera.target` and the camera azimuth are read with +X east, +Y north, +Z up. Bare native `zup` callers and ORBIS camera framing are unchanged. (#196)
+- `LightingPreset.settings` keys `sky`, `sun_visibility`, `height_ao`, `fog`, `tonemap` and `bloom` are now forwarded to the renderer and validated; a malformed value raises instead of being ignored. `ibl.intensity` raises unless `renderer_config.gi.modes` includes `ibl`, because it has no effect otherwise. (#196)
+- `RasterOverlay` and `VectorOverlay` in a 3D camera mode stop `MapScene.render` with a `MapSceneNativeUnavailable` diagnostic block. They are composited in 2D screen space and were drawn in the wrong place over 3D terrain. (#196)
+
+## [1.40.0] - 2026-09-30
+### Added
+- Terrain material bands can be placed where you want them: the `material_layer_centers` lighting setting (and `TerrainRenderParams.material_layer_centers`) sets each texture layer's centre as a fraction of the height range, instead of spacing the layers evenly. (#194)
+- Heightmap cells without data (NaN) now render as holes in `MapScene`: they are not drawn, not shaded, and credited to no source in VERITAS provenance. `TerrainRenderParams.nodata_height_below` exposes the same cut-off for direct renderer use. (#194)
+- CHRONOS: `forge3d.chronos.render_flythrough` renders a camera path as frame-perfect, repeatable frames. Each frame is compiled first from its camera, scene, label fades, texture residency and clipmap detail levels. It gets its own seed, pixel hash and provenance record, and `FlythroughManifest.replay_frame` re-renders any frame byte for byte. `certificate=True` writes one signed certificate per frame; `cache=` replays unchanged frames. The native `CompiledFrame`, `frame_seed`, `compile_frame` and `render_compiled_frame` are exported. (#185)
+- CHRONOS: on the NVIDIA Vulkan lane, a held camera shows no change in static pixels. A label fade moves no pixel by more than one 8-bit step per frame. A slow dolly across a clipmap detail band changes pixels by at most one 8-bit step more than the same dolly with detail frozen. Each frame samples exactly its compiled texture pages. (#185)
+- SUTURA: `MapScene.render` either draws natively on the GPU or raises `MapSceneNativeUnavailable` with structured diagnostics; there is no placeholder image. The SUTURA integrity and CHRONOS flythrough tests run in CI with zero skips allowed. (#190)
+- `SunPosition.to_scene_direction()` returns the sun direction in the `MapScene` convention (azimuth 0 = +Z). (#185)
+
+### Changed
+- The VERITAS demo (`examples/provenance_demo.py`) uses the *batlow* palette, places its four bands at 800 m, 1,800 m and 3,000 m so every legend entry covers real terrain, and leaves the area outside Switzerland empty and unattributed. (#194)
+- `MapScene` render caching no longer depends on the output path: moving the output directory still hits the cache. (#190)
+- `tests/test_world_coord_f32_gate.py` re-freezes the narrowing inventory at 1,821 sites through one new ledger entry. The R2 jitter swaps its two casts one for one, and `to_scene_direction` adds three unit-direction casts. No world position is narrowed. (#185)
+- Bumped the package and PyPI version to `1.40.0`.
+
+### Fixed
+- Fading labels no longer pop: glyph quads overlap, and each quad was blended at the fade alpha and rounded separately, so one frame could jump by two 8-bit steps. Each label run is now faded as a single layer. Labels at full opacity render byte for byte as before. (#185)
+
+### Compatibility
+- A `RasterOverlay` whose source is missing, unreadable, or in an unsupported format now stops `MapScene.render` with a `MapSceneNativeUnavailable` diagnostic block. In 1.39.0 the overlay was silently left out of the image. (#190)
+- Accumulation anti-aliasing jitter with a nonzero `aa_seed` follows a new R2 sequence: the seed sets the sequence phase instead of offsetting its index. Renders with a nonzero `aa_seed` and more than one sample differ from 1.39.0. `aa_seed=0` or unset is unchanged. (#185)
+- The `MapScene` render cache key no longer contains the output path, so existing ANAMNESIS cache entries from 1.39.0 miss once and every scene re-renders on its first 1.40.0 render. (#190)
+
+## [1.39.0] - 2026-09-28
+### Added
+- VERITAS: signed render provenance binds the image and per-pixel source map to the contributing terrain tiles. Offline calls without image bytes warn and remain compatible with 1.38.0 manifests. (#187)
+- Labels now compile line and curved text geometry into the scene plan, so placement and rendering use the same glyph positions. (#184)
+- MENSURA: `CrsTransform.datum_operations` names each EPSG datum operation a transform applies. RGF93 v1 (EPSG:2154) and NAD83 (EPSG:5070) reach WGS 84 only through the published null transformations EPSG:1671 (1 m) and EPSG:1188 (4 m). `reproject_raster`, `reproject_vector`, and `prepare_dem` report them with a `datum_null_transformation` diagnostic instead of treating the datums as silently equivalent. Coordinate values are unchanged. (#192)
+- MENSURA: `prepare_dem` converts a declared `orthometric_egm96` DEM stored in any built-in projected CRS, not only EPSG:4326. Each affine pixel centre is inverted to WGS 84, and the per-pixel H + N residual measures below 1e-6 m. Other CRSs still raise. (#192)
+
+### Changed
+- MENSURA: `Anchor::to_render_f32(Coord)` is now the only world-coordinate f64-to-f32 crossing and holds the only world `as f32`. The untyped `Anchor::to_render_vec3`, `to_render_direction`, and `direction_to_render` Rust helpers are removed: positions are tagged `SceneCoord::scene`, and spans and directions narrow through `Anchor::offset_to_render(SceneOffset::scene(..))`. `view_look_at` and `model_offset` take typed coordinates. Rendered values are bit-identical. (#192)
+- MENSURA: the geocentric entry points `geo::projections::geocentric::{geodetic_to_ecef, wgs84_geodetic_to_ecef}` accept only `Height<Ellipsoidal>` and return a typed height, so an orthometric or bare-float height no longer compiles into ECEF math. The DUPLA Everest jitter scene now converts the summit's 8,848.86 m orthometric height through EGM96 instead of using it as an ellipsoidal height. (#192)
+- `tests/test_world_coord_f32_gate.py` re-freezes the narrowing inventory at 1,403 sites. Every re-freeze is now chained through `tests/data/world_coord_f32_ledger.json`. The ledger records the site-level drift that landed after the ANAMNESIS freeze, reviewed to contain no world-position narrowing, and the MENSURA transition. (#192)
+
+### Fixed
+- VERITAS: the native `seal_provenance` and `verify_provenance` accept calls without image bytes again, as in 1.38.0. They warn that the call is deprecated, produce the same 1.38.0 manifest byte for byte, and verify 1.38.0 manifests. (#193)
+- `tools/verify_provenance.py` no longer crashes on 1.38.0 manifests; it reports that the image is not bound and checks everything else. (#193)
+
+## [1.38.0] - 2026-09-20
+
+### Added
+- ORBIS: whole-Earth globe rendering. Forge3D can now draw the entire planet,
+  not just flat local scenes — real Earth curvature, a horizon that bends away
+  correctly, and a camera that can descend smoothly from 408 km altitude down
+  to 1 m above the ground. Adds Python `GlobeScene` and `GlobeMetrics` with
+  `fly_to`, scripted descent, and snapshot calls; the native globe path sits
+  behind the `enable-globe` feature. (#141)
+- Globe terrain data streams in bounded pieces over the network as the camera
+  descends — locally and in the browser (WebAssembly) — without stalling
+  frames, with coarse stand-in imagery while detail arrives, and a hard
+  GPU-memory ceiling (~450 MB observed) so large datasets stay safe on modest
+  hardware. (#141)
+- Positions stay stable at planetary scale: the engine re-anchors arithmetic
+  around the camera so geometry does not jitter, and ring geometry is joined
+  without cracks between detail levels. On a physical NVIDIA Vulkan adapter
+  the audited descent measured ~0.00004 px of vertex jitter, zero crack
+  pixels, and 25/25 nonblocking streaming frames. (#141)
+- Globe views now reach across the whole source DEM: coarse context tiles
+  fill the outer clipmap rings, and COG nodata (the `GDAL_NODATA` tag) is
+  honoured, so a country-wide DEM shows its real outline on a sun-lit Earth
+  with an atmosphere rim instead of a filled rectangle. (#141)
+- `GlobeScene(earth_texture=...)` colours the Earth outside the terrain source
+  from an equirectangular image (e.g. a global elevation map), lit by the same
+  sun as the terrain, and the camera can now start up to 9,000 km out, far
+  enough to frame the whole visible Earth. `examples/orbis_swiss_alps_descent.py`
+  opens on a whole-Earth view coloured with Crameri's *bukavu* palette (NOAA
+  ETOPO 2022 outside Switzerland) and flies down onto the Eiger, Moench and
+  Jungfrau. (#141)
+
+### Fixed
+- Globe terrain shading: height normals are now built in each fragment's
+  east/north/up frame at metric scale (they were Y-up and ~1000x too steep,
+  which left slopes unlit and "crumbly"), slope-based materials use the real
+  terrain slope, and parallax mapping no longer shifts the global UV off the
+  loaded tiles (which collapsed elevation colormaps to one colour). (#141)
+- Globe geometry: coarse clipmap LOD variants were offset by the camera's
+  distance from the clipmap centre, so oblique and orbital views lost the
+  terrain; skirts no longer hang altitude-sized curtains below the terrain
+  edge. (#141)
+
+### Changed
+- Environment lighting now follows the corrected upstream IBL math (Karis
+  separable-Smith split-sum and cosine-weighted irradiance). Scenes lit mainly
+  by the environment can render modestly dimmer but more physically correct;
+  the ORBIS ground golden was regenerated against the corrected lighting.
+  (#141)
+- Bumped the package and PyPI version to `1.38.0`.
+
+### Compatibility
+- Existing flat-terrain maps, viewers, and rendering calls are unchanged; the
+  globe path is opt-in via `GlobeScene`. No existing public API was altered.
+
+## [1.37.1] - 2026-09-20
+
+### Fixed
+- DIFFERENTIA scene recovery now accounts for tricky places where a terrain
+  slope, a seam in the height data, or a cast shadow changes the image. For a
+  compatible Forge3D terrain reference, this makes the recovered ground
+  colours, sun position, sun strength, and haze more dependable. When that
+  calculation is not clear enough, Forge3D rejects it rather than quietly
+  treating a guess as a reliable adjustment. (#182)
+
+### Compatibility
+- Installing 1.37.1 does not redraw, recolour, or otherwise alter an existing
+  map. Ordinary viewer and rendering calls produce the same kind of output as
+  before. The correction applies only when an application explicitly reruns
+  `recover_scene()` to match a compatible terrain reference image.
+- A rerun of `recover_scene()` can produce different recovered colours or
+  lighting around terrain and shadow edges; that is the intended accuracy fix.
+  Its public Python API and output shapes are unchanged.
+- This does not turn arbitrary aerial or satellite photographs into supported
+  inputs. The recovery workflow remains for flat, terrain-only Forge3D
+  reference scenes with known terrain shape.
+
+### Changed
+
+- Bumped the package and PyPI version to `1.37.1`.
+
+## [1.37.0] - 2026-09-18
+1.36.0 was published from the OBLIQUA branch before it reached `main`. 1.37.0 is the
+first release built from `main` with both lines merged: everything in 1.36.0 plus
+everything merged to `main` since.
+
+### Added
+- DIFFERENTIA: differentiable inverse path tracing that recovers per-texel terrain albedo, sun direction and intensity, and aerosol turbidity from a single observed image, running the real PROMETHEUS forward kernels in reverse mode. Adds Python `recover_scene`, `RecoveredScene` and `InverseSolveUnavailable`, and the native `inverse_solve` / `inverse_render_primal` behind the `enable-inverse-pt` feature, which the wheel now builds with. (#180)
+- `hybrid_render_terrain_reference` gains `turbidity` (>= 1, default 1 = identity: spectral Beer extinction on the direct sun plus diffuse in-scatter on the environment), `sdf_scene` (a native SDF scene traversed alongside the terrain by primary and shadow rays; exhausted SDF marches fail closed), and new outputs: linear `radiance`, `luminance_variance`, `convergence_metric` and measured `traversal` counters. Mapped terrain uses spectral ReSTIR. (#174, #180)
+- TERRA-DETERMINATA v2: compute and raster determinism canaries run before a deterministic context serves work, `forge3d.determinism_probe()`, a determinism IR lint with a one-edit rewrite pass, and browser (headless Chrome WebGPU) and Apple legs of the cross-vendor matrix. (#178)
+- PROMETHEUS acceptance: a provenance-verified Gore Range DEM fixture with persisted beauty/AOV references, numeric scores and CI gates in the protected GPU lane, and a 1 -> 8 spp timing gate on a real DEM. (#174)
+
+### Changed
+- Convergence is now the estimated variance of the mean frame luminance (Welford M2/(N*(N-1)) over all frames, checked every 32 frames) instead of the running-mean stability window, so renders stop at different frame counts than in 1.36.0. (#174)
+- `albedo_map` accepts an `(H, W, 3)` linear-RGB array as well as the `(H, W, 4)` RGBA form. `albedo_sampling` now defaults to `None`, which means nearest for RGBA maps (the 1.36.0 behaviour) and bilinear for RGB maps; an explicit value is honoured as before. Nearest sampling and the alpha fallback also apply in the inverse solver's adjoint: texels that fall back to the constant albedo receive no gradient.
+- Bumped the package and PyPI version to `1.37.0`.
+
+### Fixed
+- The `seed` argument had no effect on the terrain kernel: its RNG state XOR-ed `seed` with `seed ^ constant`, so every seed produced the same image. Seeds now give independent streams, hashed on the global sensor pixel so poster tiles still reproduce the monolithic render exactly. Output for a given seed therefore differs from 1.36.0. (#174)
+- Terrain ReSTIR could finalize a reservoir weight far outside its contract on grazing surfaces (measured 4.4e6) and abort the render; the weight is now capped at 4.0 at the source. (#177)
+- The determinism IR lint missed inlined fusion edges (455 sites, several on the canonical terrain path, are now barriered), and the Apple-leg acceptance job could run before its artifact existed. (#179)
+- The AETHER spectral reference bound its terrain resources without the earth-curvature uniform (binding 10) its layout declares; it is now bound.
+- The wavefront path tracer bound a 96-byte uniform block to the ReSTIR shaders, whose shared camera block is 128 bytes since OBLIQUA; it now supplies the full block (single-pass values, so its output is unchanged).
+- Type stubs: `hybrid_render_aether_spectral_reference` no longer lists parameters the native function does not accept.
+
+### Compatibility
+- Default renders (no albedo map, pinhole camera, no tile offset) are byte-identical to `main` before this release. They differ from 1.36.0 only through the seed and convergence changes above.
+- OBLIQUA's public API is unchanged: RGBA maps default to nearest sampling as in 1.36.0, and `render_terrain_poster` tiles remain byte-identical to the monolithic render.
+
+## [1.36.0] - 2026-09-05
+### Added
+- OBLIQUA: added public `render_terrain_poster` rendering of exact full-sensor tiles for orthographic, pinhole, and off-axis (oblique) terrain cameras, with full-frame dimensions, sensor rectangles, pixel offsets, independent per-tile convergence, owner-scoped peak-memory diagnostics, ReSTIR reservoir evidence, and render-certificate inputs.
+- Added terrain-grid RGBA albedo maps with explicit `nearest` sampling for categorical data and `bilinear` sampling for continuous data, used consistently by beauty, albedo AOV, and ReSTIR terrain shading.
+- Added deterministic camera, albedo, and poster contract coverage plus representative Southeast Europe population and Swiss land-cover examples.
+
+### Fixed
+- Corrected terrain ReSTIR spatial reweighting for receiver materials and extended resource tracking with owner-scoped allocation captures so poster-tile memory evidence excludes unrelated live allocations.
+
+### Changed
+- Bumped the package and PyPI version to `1.36.0`.
+
+## [1.35.0] - 2026-08-13
+### Added
+- HELIOS: added public NREL SPA solar positioning via `forge3d.geo.solar_position` while preserving the existing NOAA-compatible `sun_position` APIs, geodetic-curvature/refraction viewshed and shadow APIs, and shared PROMETHEUS min-max terrain traversal for viewshed and shadow queries.
+- HELIOS acceptance includes independent Whitebox and golden-image evidence, deterministic matching DX12/Vulkan physical-GPU results, and zero measured renderer memory growth.
+
+### Changed
+- Bumped the package and PyPI version to `1.35.0`.
+
+## [1.34.0] - 2026-07-25
+### Added
+- DUPLA: double-float (DD) arithmetic in lockstep Rust and WGSL, with Knuth/Dekker transforms and Joldes-Muller-Popescu error bounds. Adds the `forge3d.precision` module plus the `dd_selftest`, `dd_harness`, and `dd_jitter_demo` entry points, backend exactness canaries, tracked GPU proof buffers, and certificate `precision`/`jitter` evidence. Measured on an RTX 3070 across DX12 and Vulkan, every operation stays inside its cited bound (add 2.39/3 u2, mul 5.63/7, div 5.92/15, sqrt 3.34/15) over 100M generated plus 1M adversarial vectors per operation with zero mirror mismatches.
+- EUCLIDEA: exact geometric predicates and a boolean overlay engine (`src/geometry/exact`, `src/geometry/overlay`), with a verification oracle, snap rounding, ring/face reconstruction, and validity checks, reached through `forge3d.gis`.
+- ANAMNESIS: content-addressed render caching. Adds the `forge3d.anamnesis` module and the `anamnesis_leaf_key`, `anamnesis_pass_key`, `anamnesis_engine_fingerprint`, `anamnesis_store_verify`, `anamnesis_store_gc`, `anamnesis_store_put_leaf`, `anamnesis_store_get`, and `anamnesis_restore_rgba8` entry points. Render entry points take a `cache=` keyword, and cross-backend portability is proven physically: a store seeded on NVIDIA Vulkan restores through DX12 in a separate job and clean workspace.
+- COMPENDIUM: the F3DZ DEM codec. Adds the `forge3d.codec` module with `compress_dem`, `decompress_dem`, and `verify_dem`, a fail-closed decoder, CRC and error-bound verification, certificate `codec` evidence, and a cross-platform determinism lane proving every corpus page is byte-identical between CPU and GPU decode.
+- LIMES: analytic vector coverage. Adds `vector_render_analytic_py` and `vector_coverage_primitives_py`, and a `quality="analytic"` option on `VectorScene.render_oit`/`render_snapshot` that computes exact round-stroke coverage on the GPU instead of tessellating. Agreement with a committed 64x64 supersampled reference is within 1e-3 mean and 0.5/255 maximum absolute error across the torture sheet.
+
+### Fixed
+- `determinism-matrix.yml`: the `f3dz-stream` job checked out without pinning `ref` to the pull-request head, unlike every other checkout in that workflow. It is now exact-head pinned, and the provenance gate covers every workflow rather than `ci.yml` alone.
+- The LIMES numerical, ablation, mosaic, and determinism gates required only `f3d.has_gpu()`, which is also true for the CPU rasterizers hosted runners expose. On hosted Windows WARP one torture case took 17 minutes and failed the reference gate, against 0.13 s and a pass on real adapters; ten such cases overran the 35-minute job budget and cancelled the lane. They now require a hardware adapter.
+- Docs workflow: pull-request runs shared one global `pages` concurrency group with `cancel-in-progress`, so any two overlapping runs cancelled each other and the loser reported a red `Build Docs` check. Pull requests now use a per-ref group; `pages` stays serialized for the runs that actually deploy.
+
+### Changed
+- Bumped the package and PyPI version to `1.34.0`.
+- LIMES ingest and resolve CPU cost reduced: `push_arc` reuses a scratch buffer instead of allocating one vector per arc (~400k allocations on the 100k-segment throughput scene, 63.3 -> 51.5 ms), and `linear_to_straight_rgba8` writes through a pre-sized buffer instead of 8.3M individual pushes (18.7 -> 14.6 ms). Output is byte-identical.
+- The LIMES throughput gate now measures frame time, as `31-limes.md` requirement 6 states, rather than summed `gpu_ms`. The previous metric compared GPU time against a default path that spends 0.089 ms of a ~54 ms frame on the GPU, the rest being CPU tessellation. The gate carries a documented deviation: the measured ratio is 4.2-4.6x rather than the required 2x, so it is set as a regression bound at 5.5x, and the shortfall is recorded rather than hidden.
+
+## [1.33.0] - 2026-07-14
+### Added
+- Windowed remote `read_cog` now streams over HTTP range requests for chunky-planar **striped and tiled** COGs, fetching only the strips or tiles that overlap the requested window instead of downloading the whole object (`src/gis/cog_range.rs` wraps `RangeReader` in a `Read+Seek` cursor feeding a window-selective strip/tile decoder). Measured on a 1024² 64-tile fixture: a 400×400 window transfers ~22.7% of the object (1.19× the intersecting tile payload); a 40×40 in-tile window ~4.0%.
+- Added honest, distinct diagnostics for the remote COG path: `range_read` for a streamed window, `range_fallback` (with `unsupported_layout`/`range_not_supported`/`invalid_range_response` reasons) for a full-object fallback, and `cache_hit`/`cache_miss` for the fetch cache.
+
+### Fixed
+- `RangeReader` validates every HTTP 206 partial response — `Content-Range` start/end/total and body length — before the bytes may enter the byte cache or a decoder, and accepts case-varied `bytes` range-unit names per RFC 9110 §14.1.
+- Out-of-bounds windows raise `InvalidArgument` after dimensions are established via metadata range requests, without ever triggering a full-object download — including on layouts the windowed decoder cannot assemble.
+- A server that ignores `Range` or returns an invalid 206 falls back to a correct full fetch-to-cache decode rather than corrupting the read; fatal decode errors (e.g. a corrupt TIFF header) propagate without any fallback download.
+
+### Changed
+- Bumped the package and PyPI version to `1.33.0`.
+- Split the raster reader (`raster_info.rs` into `raster_read`/`raster_tags`/`raster_values`/`raster_window`) and the COG range reader (`range_reader.rs` into `range_cache`/`range_stats`/`content_range`) to honor the repository's module-size guideline.
+
+## [1.32.0] - 2026-07-14
+### Added
+- Added signed render certificates with live GPU-pass timing and verified shader-source provenance across the production render surface.
+- Added CI gates for resource allocation ownership, negotiated capabilities, dead render structures, certificate coverage, clean-checkout fixtures, and determinism artifact attribution.
+- MENSURA: added a pure-Rust CRS/projection engine (Transverse Mercator, Lambert Conformal Conic 2SP, Albers Equal-Area, Mercator, Polar Stereographic, and geocentric) reached through a single dispatch table, an expanded ITRF Helmert datum-transform surface, Karney-geodesic distance/area, and EGM96 geoid-height lookups.
+- MENSURA: added a first-class `height_system` threaded through `RasterInfo` and DEM preparation (with chart-datum carry-through), a canonical antimeridian polygon splitter, and world-coordinate f32-narrowing anchoring guards.
+- MENSURA: added geodesy/CRS regression coverage — a projection oracle, dateline-splitter and height-system test matrices, per-method conformance residual evidence, and a compile-fail world-coordinate f32 source gate.
+
+### Fixed
+- Refused software and hypervisor-virtualized adapters in deterministic mode so their hashes cannot masquerade as physical-hardware evidence; real hardware hashes remain pairwise and golden checked with zero-byte tolerance.
+- Made the canonical determinism inputs and IBL precompute source deterministic, including explicit adapter metadata for every accepted hash.
+- Corrected clean-checkout golden, LFS, font, packaging, and cross-platform CI setup defects.
+
+### Changed
+- CENSOR render paths now report explicit degradations rather than silently claiming unavailable GPU timing or fallback behavior as successful execution.
+- MENSURA: `forge3d.gis.reproject_raster` and vector reprojection now raise structured errors (`InvalidCrs` at parse, `TransformFailed` / `BackendUnavailable` at transform) with per-pixel failure accounting, instead of silently returning an unchanged or all-nodata raster with a success status.
+- No migration is required; existing Python APIs remain compatible.
+
+## [1.31.0] - 2026-07-09
+### Added
+- Completed the Blender-outmatch P2/P3 map rendering quality pass: COG/cache streaming, indexed clipmap terrain rendering, native 3D Tiles/COPC point rendering, terrain screen-space effects, VT timing/metadata, GPU water/cloud map-scene controls, memory/timing diagnostics, textured glTF landmarks, thematic GPU styling, and Arabic label shaping coverage.
+- Added the P2/P3 implementation audit and validation evidence to `docs/3d-map-rendering-quality-blender-outmatch-plan.md`, with all P2 tasks full and evidence-based P3 deferrals recorded.
+- Added the P2 recipe golden baselines for clipmaps, 3D Tiles/COPC points, screen-space effects, water/clouds, textured glTF, thematic choropleths, and Arabic label joining.
+
+### Changed
+- Bumped the package and PyPI version to `1.31.0`.
+- Removed the recipe-golden ignore rules that kept intended P2/P3 baselines out of version control.
+
+## [1.30.0] - 2026-07-04
+### Added
+- Completed the Blender-outmatch P0/P1 map rendering quality block: MapScene GPU terrain rendering, labels/vectors, offline output, presets, alignment diagnostics, SDF text atlas support, material maps, buildings, cartographic furniture, Hosek-Wilkie sky, 16-bit/color pipeline work, and recipe-level golden gates.
+- Added the P0/P1 implementation audit to `docs/3d-map-rendering-quality-blender-outmatch-plan.md`, marking all BOP-P0 and BOP-P1 tasks full with residual polish tracked separately.
+
+### Changed
+- Bumped the package and PyPI version to `1.30.0`.
+
+## [1.29.0] - 2026-07-02
+### Added
+- G-002c: Added Rust-first GIS vector metadata/read, CRS reprojection, geometry measurement/topology, rasterization, geometry masks, raster masks, and thematic raster APIs.
+- Added `forge3d.gis.normalize_raster(...)` and `forge3d.gis.classify_raster(...)` for nodata-aware normalization and explicit-bin classification with class tables.
+- Added the G-002c C6 thematic raster implementation plan and regression coverage for the thematic raster surface.
+
+### Changed
+- Updated package metadata to describe forge3d's Rust-first GIS vector, rasterization, mask, thematic, CRS, affine, windowing, and reprojection support.
+- Bumped the package and PyPI version to `1.29.0`.
+
+## [1.28.0] - 2026-06-30
+### Added
+- G-002a1: Added public Rust-backed `forge3d.gis.read_raster(path, bands=None, window=None, masked=False)` with 1-based band selection, in-bounds pixel windows, serialized `RasterInfo` metadata, per-band nodata summaries, and true-valid masks when requested.
+- G-002b: Added Rust-first local TIFF GIS CRS/affine/bounds/windowing/resampling/alignment/reprojection APIs with stable diagnostics and a support matrix documenting built-in EPSG:4326/EPSG:3857 limits.
+
+### Changed
+- Sealed the G-002a1 local raster read/write foundation before G-002c planning: `read_raster_info`, `read_raster`, `write_raster`, `read_raster_window`, and `read_raster_mask` now share Rust-backed TIFF read internals.
+- Updated package metadata to describe forge3d's local GIS raster read/write, CRS, affine, windowing, and reprojection support.
+- Bumped the package version to `1.28.0`.
+
+## [1.27.0] - 2026-06-29
+### Added
+- G-001: Added the public `forge3d.gis` module surface with `RasterInfo`, `read_raster_info(path)`, and `write_raster(...)`.
+- G-002a: Added Rust TIFF-backed local raster metadata reading, PyO3 bindings, Python wrappers, type stubs, and API contract coverage.
+- G-002a1: Added GeoTIFF writing support covering CRS authority metadata, affine transforms, nodata, creation options, overwrite validation, warning codes, and round-trip raster tests.
+
+### Changed
+- Updated package metadata to describe forge3d's Rust-backed local GIS raster read/write support.
+- Bumped the package version to `1.27.0`.
+
+## [1.26.0] - 2026-05-18
+### Added
+- Implemented Spec 006 P2 material, virtual-texture, and large-scene polish: deterministic VT family validation, textured-building material diagnostics, advanced static label planning, and large-scene resource summaries.
+- Added P2 support diagnostics for unsupported VT families, missing texture paths, missing UVs, unsupported texture formats, unavailable cache/LOD stats, unsupported instancing paths, estimated GPU memory, experimental label paths, and explicit scalar/material fallbacks.
+- Added support docs and audit coverage for VT normal/mask status, building texture prerequisites and fallback behavior, advanced labels, large-scene offline scope, and non-MVP-blocking P2 deferrals.
+
+### Changed
+- Updated package metadata to describe forge3d's P2 material/VT diagnostics, advanced labels, large-scene summaries, and reproducible offline map bundles.
+- Bumped the package version to `1.26.0`.
+
+## [1.25.0] - 2026-05-18
+### Added
+- Implemented Spec 005 P1 map asset workflows: data-driven `LabelLayer` ingestion from features, typography coverage and fallback declarations, public `MapSceneBuildingLayer` and `Tiles3DLayer` scene adapters, and deterministic map-scene bundle round-trip state.
+- Added structured P1 diagnostics for missing label fields, Unicode coverage gaps, unsupported tile formats/features, missing external assets, unavailable terrain sampling, Pro-gated paths, and placeholder/fallback paths.
+- Added `examples/mapscene_p1_assets_bundle_showcase.py`, which uses repo datasets plus a local synthetic tileset to exercise labels, typography, buildings, 3D Tiles review metadata, validation diagnostics, and bundle reload.
+
+### Changed
+- Updated package metadata to describe forge3d's P1 map asset layers, 3D Tiles review support, diagnostics, and reproducible bundle workflow.
+- Bumped the package version to `1.25.0`.
+
+## [1.24.0] - 2026-05-18
+### Added
+- Implemented specs 001-004 for offline 3D map workflows: structured diagnostics/support matrices, label API truthfulness, deterministic `LabelPlan`, and the typed `MapScene` MVP.
+- Added public `Diagnostic`, `ValidationReport`, support-status, and render-failure policy contracts with deterministic serialization and bundle-ready reporting.
+- Added deterministic label planning with priority classes, keepouts, accepted/rejected label summaries, and validation diagnostics.
+- Added `MapScene`, `SceneRecipe`, typed terrain/raster/vector/label/building/point-cloud recipe objects, pre-render validation, PNG rendering, and deterministic review-bundle save support.
+- Added canonical MapScene examples plus `examples/mapscene_bundled_datasets_showcase.py`, which uses the bundled `mini_dem` and `sample_boundaries` datasets to exercise specs 001-004 together.
+
+### Changed
+- Updated package metadata to describe forge3d as a Rust/WebGPU 3D map engine with diagnostics, labels, and reproducible scene bundles.
+- Bumped the package version to `1.24.0`.
+
+## [1.23.0] - 2026-03-30
+### Added
+- `pip install forge3d` now installs the `interactive_viewer` command, so standard viewer usage no longer requires a separate `cargo build --release --bin interactive_viewer` step.
+- Completed Epic TV22 scatter wind animation across the terrain renderer and interactive viewer workflows.
+- Added regression coverage for `render_with_aov(..., time_seconds=...)` and an opt-in live viewer wind path covering viewer time accumulation and camera updates.
+
+### Fixed
+- Viewer IPC now rejects invalid terrain scatter wind payloads instead of silently replacing them with defaults.
+- Hardened the terrain scatter Python contract so invalid `wind` objects fail fast before serialization.
+- Updated viewer and example documentation to use the installed `interactive_viewer` command by default, while keeping direct Cargo execution as a source-checkout fallback.
+
+### Changed
+- Bumped the package version to `1.23.0`.
+
+## [1.22.0] - 2026-03-30
+
+### Added
+- Implemented Epic TV17 terrain camera rigs with reusable orbit, rail, and target-follow rig builders in `forge3d.camera_rigs`.
+- Added target-aware `CameraKeyframe` editing APIs, a dedicated terrain camera rig demo, and regression coverage for determinism, clearance enforcement, and target-bearing playback/export.
+
+### Changed
+- Bumped the package version to `1.22.0`.
+
+## [1.21.0] - 2026-03-29
+
+### Added
+- Implemented Epic TV16 terrain scene variants and review layers across scene bundles, the Python viewer handle surface, and the viewer IPC/runtime state path.
+- Added named `ReviewLayer` and `SceneVariant` bundle schema support, atomic list/apply/query APIs, and regression coverage for variant persistence, round-trips, and manual layer overrides.
+- Added TV16 bundle documentation updates covering the canonical `scene/state.json` payload and the Python scene-bundle workflow.
+
+### Changed
+- Bumped the package version to `1.21.0`.
+
+## [1.19.0] - 2026-03-23
+
+### Added
+- Implemented Epic TV13: Terrain Population LOD Pipeline with QEM mesh simplification, auto-generated scatter LOD chains, and HLOD clustering wired through the renderer, viewer, and IPC paths.
+- Added `forge3d.geometry.simplify_mesh()`, `forge3d.geometry.generate_lod_chain()`, `forge3d.terrain_scatter.auto_lod_levels()`, and `forge3d.terrain_scatter.HLODPolicy`.
+- Added TV13 documentation, an end-to-end Mt. Fuji demo, and targeted Rust/Python regression coverage for the new workflow.
+
+### Fixed
+- Hardened TV13 mesh simplification bounds validation so malformed meshes are rejected across all target ratios instead of propagating corrupt data.
+- Corrected HLOD cluster activation bounds to account for mesh extents at per-instance scale, preventing premature activation for large transformed instances.
+- Fixed default auto-LOD ratio generation for `lod_count > 5`.
+- Fixed the TV13 demo import fallback so stale installed `forge3d` wheels are replaced by the repo copy when needed.
+
+### Changed
+- Bumped the package version to `1.19.0`.
+
+## [1.18.0] - 2026-03-22
+
+### Added
+- Implemented Epic TV6: Heterogeneous Terrain Volumetrics with bounded density volumes, viewer IPC wiring, and Python preset constructors for valley fog, plume, and localized haze.
+- Added TV6 documentation, a terrain volumetrics demo, and regression coverage for density-volume config export, viewer IPC reporting, and real-DEM render-budget validation.
+
+### Changed
+- Bumped the package version to `1.18.0`.
+
+## [1.17.0] - 2026-03-22
+
+### Added
+- Implemented Epic TV10: Terrain Subsurface Materials with per-layer subsurface controls for snow, rock, and wetness terrain layers.
+- Added terrain-side subsurface shader wiring, native uniform/config plumbing, a dedicated TV10 workflow doc page, a real-DEM example, and dedicated runtime plus golden-image coverage.
+
+### Changed
+- Published the TV10 workflow in the main docs navigation and API reference.
+- Extended the terrain golden CI lane to run the new TV10 goldens and hardened the TV10 real-DEM example test to skip on unsupported hosted adapters.
+
+## [1.20.0] - 2026-03-24
+
+### Added
+- Implemented Epic TV12 terrain offline render quality with deterministic offline accumulation, adaptive sampling, HDR resolve/export, aligned terrain AOV support, and optional OIDN denoising through the public Python API.
+- Added the TV12 public docs page, example workflow, offline controller, HDR frame binding, native offline shaders/passes, and regression coverage for architecture, controller behavior, and runtime image quality.
+- Added the adjacent terrain renderer updates required by the shipped TV12 path, including depth/readback plumbing, terrain data revision handling, reflection-probe terrain integration, and terrain-scatter blend controls that share the same renderer surface.
+
+### Changed
+- Tightened the offline contract so `render_offline()` requires explicit `OfflineQualitySettings(enabled=True)`, adaptive jitter budgeting covers the full planned sample budget, and `HdrFrame.save()` requires an explicit `.exr` suffix while releasing the GIL during export.
+- Bumped the package version to `1.20.0`.
+
+## [1.16.0] - 2026-03-22
+
+### Added
+- Implemented Epic TV5: Local Probe Lighting for Terrain Scenes — SH L2 irradiance probes for terrain global illumination.
+- Added probe baker, GPU types, and `SHL2` spherical harmonics infrastructure in `src/terrain/probes/`.
+- Added `terrain_probes.wgsl` shader with probe sampling, blending, and debug visualization modes.
+- Added local probe lighting overview documentation page for TV5.
+
+### Changed
+- Bumped the package version to `1.16.0`.
+
+## [1.15.1] - 2026-03-21
+
+### Fixed
+- Hardened the TV4 GPU test gating so generic hosted-runner Python jobs skip the new terrain-heavy tests unless the current adapter is verified as terrain-render-capable. This keeps the dedicated probed terrain lanes authoritative while restoring green CI for the release branch.
+
+## [1.15.0] - 2026-03-21
+
+### Added
+- Added the public TV4 terrain workflow documentation page and linked it from the main docs spine and API reference.
+- Added a shared terrain-noise shader unit for terrain material variation and existing terrain detail-noise callsites.
+- Added bounded TV4 terrain material variation controls through `MaterialNoiseSettings` and `MaterialLayerSettings.variation`.
+- Added a real-DEM TV4 example plus regression coverage for shared noise wiring, zero-regression defaults, visible snow/rock/wetness variation output, and the TV4 render-time budget.
+- Added a CI example lane for the TV4 terrain material variation demo.
+
+### Changed
+- Bumped the package version to `1.15.0`.
+
+## [1.14.0] - 2026-03-20
+
+### Added
+- Added terrain workflow documentation pages for the first three terrain-visualization epics:
+  - TV1 terrain atmosphere path parity
+  - TV2 terrain AOV and multi-channel EXR export
+  - TV3 terrain scatter and population
+- Added the `forge3d.terrain_scatter` Python workflow to the published docs spine and API reference.
+- Added terrain scatter upload, viewer IPC wiring, and renderer stats/memory-report surfaces for terrain-native population workflows.
+- Added terrain AOV multi-channel EXR export coverage and a dedicated TV2 example path in CI.
+
+### Changed
+- Bumped the package version to `1.14.0`.
+- Promoted the TV1-TV3 terrain workflows into the main documentation navigation so they ship as first-class public docs instead of notes/examples only.
+
+## [1.13.1] - 2026-03-19
+
+### Fixed
+- Stopped `Scene.enable_soft_light_radius()` from panicking during pipeline creation by removing eager construction of unsupported multi-light and soft-shadow pipelines.
+- Fixed the point/spot light shader to use depth-array shadow resource types that match the Rust bind-group layout, eliminating the `invalid function call` panic in `Scene.enable_point_spot_lights()`.
+- Stopped eager construction of the unused point/spot shadow pipeline, avoiding a second validation failure once the shader module is created successfully.
+
+### Added
+- Added `tests/test_light_feature_enablement.py` to lock the Windows notebook repro sequence: create `Scene`, upload `mini_dem`, enable soft light radius, enable point/spot lights, add/clear lights, and render successfully.
+
+## [1.13.0] - 2026-03-17
+
+### Changed
+- Removed the legacy `render_raster`, `render_polygons`, and `render_raytrace_mesh` Python API in favor of the viewer/IPC rendering path.
+- Raised the Python support floor to 3.10+ and aligned the Rust abi3 target with that floor (`abi3-py310`).
+- Refreshed package metadata, docs version sourcing, and public API smoke coverage for the developer-platform packaging work.
+
+### Added
+- Added `tests/test_install_smoke.py` to gate import/public-surface/version smoke checks.
+- Added Linux `aarch64` wheel builds to CI and a new tag-driven `publish.yml` workflow for PyPI releases.
+- Added `docs/product/pro-boundary-notes.md` as the Phase 1 decision log for the future open/Pro split.
+- Added an offline Phase 3 license module, Pro-gating tests, and a shared pytest fixture for Pro-only workflows.
+
+### Documentation
+- Rewrote the README around the developer-platform launch story and open/Pro split.
+- Added Pro callouts to gated tutorials and gallery entries.
+- Added `CONTRIBUTING.md`, `SECURITY.md`, and `docs/product/launch-blog.md` for launch readiness.
+
+## [1.12.2] - 2026-02-20
+
+### Added
+- **API consolidation execution coverage**
+  - Added Scene/runtime behavior tests for SSGI/SSR and bloom execution wiring.
+  - Added integration coverage for point-cloud GPU path and COPC/LAZ fixture gates.
+  - Added API docs pages for reflections and cloud shadows and refreshed audit snapshots.
+
+### Fixed
+- **Scene SSAO uniform wiring**
+  - Updated Scene-side SSAO uniform layout to match WGSL `SsaoSettings` (including sample count and projection parameters), preventing silent zero-sample occlusion.
+  - Corrected runtime `proj_scale` upload to use the documented formula `0.5 * height * P[1][1]` from the active projection matrix so SSAO/GTAO screen-space radius tracks camera FOV.
+  - Aligned SSAO `ao_min` default to `0.35` (matching shader defaults/docs), restoring the intended ambient occlusion floor in rendered output.
+- **Bloom CPU fallback threshold behavior**
+  - Replaced threshold remap/clamp path with shader-consistent soft-threshold extraction to avoid collapse at higher threshold values.
+- **Test safety**
+  - Updated GPU scene probe helpers to catch `Exception` instead of `BaseException`, preserving `KeyboardInterrupt`/`SystemExit` semantics.
+
+## [1.12.1] - Vector Export (SVG/PDF)
+
+### Added
+- **Priority 5 — Vector Export for Print-Grade Overlays**
+  - New `src/export` module with projection, SVG, and label text generation.
+  - `project_3d_to_2d()`: 3D to 2D projection with view-projection matrix.
+  - `project_2d_to_screen()`: 2D bounds to screen coordinate mapping.
+  - `Bounds2D`: Axis-aligned bounding box for coordinate mapping.
+  - `vectors_to_svg()`: Generate SVG from polygon and polyline definitions.
+  - `labels_to_svg_text()`: Generate SVG text elements with halo support.
+  - `SvgExportConfig`: Configuration for SVG export (precision, background, line styles).
+  - New `python/forge3d/export.py` module with pure-Python API.
+  - `VectorScene`: Container class for collecting polygons, polylines, and labels.
+  - `generate_svg()`: Generate SVG string from VectorScene.
+  - `export_svg()`: Export VectorScene to SVG file.
+  - `export_pdf()`: Export to PDF via optional cairosvg dependency.
+  - `validate_svg()`: XML structure validation for SVG output.
+  - Support for polygons with holes (evenodd fill-rule).
+  - Label halo rendering via stroke for better readability.
+  - New example: `examples/vector_export_demo.py` with 4 demo types (simple, contours, features, full).
+  - 47 new tests for SVG generation and coordinate projection.
+
+## [1.12.0] - 3D Buildings Pipeline
+
+### Added
+- **Priority 4 — 3D Buildings Pipeline**
+  - **Roof Type Inference (M4.1)**: `RoofType` enum with 10 roof shapes (flat, gabled, hipped, pyramidal, dome, mansard, shed, gambrel, onion, skillion).
+  - `infer_roof_type()` function to infer roof type from OSM tags (`building:roof:shape`, `roof:shape`, building type).
+  - Height multiplier per roof type for realistic building extrusion.
+  - **Material Presets (M4.2)**: `BuildingMaterial` struct with PBR properties (albedo, roughness, metallic, IOR, emissive).
+  - 18 material presets: brick, concrete, glass, steel, aluminum, wood, plaster, stone, sandstone, granite, marble, and roof materials.
+  - `material_from_tags()` to infer materials from OSM tags (`building:material`, `building:facade:material`).
+  - `material_from_name()` for preset lookup.
+  - CSS color parsing (`#RGB`, `#RRGGBB`, named colors) for building colors.
+  - **CityJSON Parser (M4.3)**: Full CityJSON 1.1 format parser (`parse_cityjson()`).
+  - Support for Building and BuildingPart city objects.
+  - LOD selection (prefers highest available LOD).
+  - Transform (scale/translate) application to vertices.
+  - CRS extraction from metadata.
+  - Automatic normal generation for parsed geometry.
+  - **Terrain Integration (M4.4)**: `BuildingRenderData` struct for GPU-ready building batches.
+  - `Tiles3dRenderer::prepare_buildings()` and `get_visible_buildings()` methods.
+  - Distance-based building culling.
+  - **Python API (M4.5)**: New `forge3d.buildings` module.
+  - `Building`, `BuildingLayer`, `BuildingMaterial` dataclasses.
+  - `add_buildings()` - Load buildings from GeoJSON with extrusion.
+  - `add_buildings_cityjson()` - Load buildings from CityJSON.
+  - `add_buildings_3dtiles()` - Load building metadata from 3D Tiles.
+  - Python bindings: `infer_roof_type_py()`, `material_from_tags_py()`, `material_from_name_py()`, `parse_cityjson_py()`.
+  - 44 new tests covering extrusion, materials, CityJSON parsing, and roof inference.
+
+## [1.11.1] - CRS Reprojection Support
+
+### Added
+- **Priority 3 — On-the-fly CRS Reprojection (PROJ)**
+  - Feature-gated PROJ library integration (`proj` Cargo feature).
+  - New `src/geo` module with `reproject_coords`, `reproject_point`, `validate_crs`, `crs_equal` functions.
+  - Python bindings: `proj_available()`, `reproject_coords()` exposed to Python.
+  - Python wrapper module `python/forge3d/crs.py` with pyproj fallback.
+  - `transform_coords()`: Transform coordinate arrays between CRS (e.g., WGS84 to UTM).
+  - `reproject_geom()`: Reproject Shapely geometries.
+  - `crs_to_epsg()`: Parse EPSG codes from CRS strings.
+  - `get_crs_from_rasterio()`, `get_crs_from_geopandas()`: Extract CRS from geospatial files.
+  - `render_polygons()` now accepts `target_crs` parameter for automatic reprojection.
+  - `TerrainRenderParams` now includes `terrain_crs` field for terrain coordinate system.
+  - Support for both modern pyproj (>= 2.0) and legacy pyproj APIs.
+  - Comprehensive test suite: `test_crs_reproject.py`, `test_crs_auto.py`.
+
+## [1.11.0] - Scene Bundle & Style Spec
+
+### Added
+- **Priority 1 — Scene Bundle (.forge3d) Support**
+  - Implemented reproducible scene archive format containing terrain, overlays, camera state, and render settings.
+  - New `src/bundle` module with `BundleManifest` schema and checksum validation.
+  - Python API: `save_bundle()`, `load_bundle()`, `is_bundle()` for easy artifact management.
+  - Interactive Viewer integration: Save and load full scene state via IPC commands.
+  - CLI integration: `--save-bundle` and `--load-bundle` flags for batch processing and restoration.
+
+- **Priority 2 — Mapbox Style Spec Import**
+  - Full Mapbox GL Style Spec (v8) JSON parser for ecosystem compatibility.
+  - New `src/style` module with types, parser, converters, expressions, and sprite loading.
+  - Supported layer types: `fill`, `line`, `symbol`, `background`, `circle`.
+  - Paint properties: `fill-color`, `fill-opacity`, `line-color`, `line-width`, `text-color`, `text-halo-*`.
+  - Filter expressions: `==`, `!=`, `all`, `any`, `has`, `!`, `in`.
+  - CSS color parsing: hex (`#RGB`, `#RRGGBB`), `rgb()`, `rgba()`, `hsl()`, named colors.
+  - **Data-driven expression evaluation**: `interpolate`, `step`, `match`, `case`, `coalesce`.
+  - **Math/logic operators**: `+`, `-`, `*`, `/`, `%`, `^`, `sqrt`, comparison, boolean logic.
+  - **Sprite atlas loading**: Load sprite.json metadata and atlas image dimensions.
+  - **Glyph/font support**: PBF glyph range management for Mapbox fonts.
+  - Python API: `load_style()`, `apply_style()`, `parse_color()`, `evaluate_color_expr()`, `evaluate_number_expr()`.
+  - Visual diff tests for data-driven styling verification.
+  - Interactive viewer example: `examples/style_viewer_interactive.py`.
+
+## [1.10.1] - OIT Transparency & Shadow Quality
+
+### Added
+- **Order-Independent Transparency (OIT)**
+  - Implemented Weighted Blended OIT (WBOIT) for correct rendering of overlapping transparent surfaces (e.g., vector overlays).
+  - Added `enable_oit()` and `disable_oit()` methods to `Scene` and `Viewer`.
+  - Dual-source blending pipeline integration for `VectorOverlayStack`.
+- **Shadow Quality Improvements**
+  - Added compute-shader based separable Gaussian blur pass for VSM/EVSM/MSM moment maps.
+  - Improved shadow softness and reduced artifacts in variance shadow maps.
+
+### Fixed
+- **Terrain Rendering**
+  - Fixed "edge cliff" artifacts by correcting UV clamping in `terrain.wgsl`.
+  - Added deterministic analytic height fallback for sentinel tiles to prevent flat shading anomalies.
+
+## [1.10.0] - 3D Tiles & Point Cloud Platform
+
+### Added
+- **Phase 5 / P5 — 3D Geospatial Platform (3D Tiles & Point Clouds)**
+  - **3D Tiles Support** (OGC Standard)
+    - Native `tileset.json` parser with hierarchical traversal support.
+    - B3DM (Batched 3D Model) payload decoder with glTF 2.0 integration.
+    - PNTS (Point Cloud) payload decoder with feature table parsing.
+    - Screen-Space Error (SSE) based LOD selection (`compute_sse`, `should_refine`).
+    - Hierarchical culling and traversal iterator (`TilesetTraverser`).
+  - **Point Cloud System** (Massive Dataset Support)
+    - COPC (Cloud Optimized Point Cloud) reader with LAZ 1.4 decompression.
+    - EPT (Entwine Point Tile) schema support for octree-based streaming.
+    - Out-of-core octree traversal with frustum culling and LOD management.
+    - Quantitative attribute extraction (intensity, classification, color).
+  - **Python API Bindings**
+    - `Tiles3dRenderer` and `PointCloudRenderer` for high-performance drawing.
+    - `Tileset` and `CopcDataset` classes for asset management.
+    - Comprehensive test suite coverage: `test_3dtiles_parse.py`, `test_copc_parse.py`.
+
+### Documentation
+- Added Phase 5 implementation plan details to `docs/roadmap/roadmap.md`.
+- Updated API reference with new geospatial modules.
+
+## [1.9.9] - Creator Workflow & Map Plate Compositor
+
+### Added
+- **Phase 4 / P4.1–P4.3 — Map Plate Compositor (Creator Workflow)**
+  - P4.1: `MapPlate` class with configurable region layout for professional cartographic output.
+  - Map plate region system supporting main map area, legend, scale bar, title, and attribution zones.
+  - Flexible layout engine with percentage-based or absolute positioning for each plate region.
+  - P4.2: Auto-generated legends from colormap with customizable styling and positioning.
+  - Scale bar generation with automatic unit selection (meters, kilometers) based on map extent.
+  - North arrow integration with configurable style and placement within plate layout.
+  - P4.3: Export pipeline supporting PNG and PDF output formats with embedded layout metadata.
+  - High-resolution export capability (up to 16K) maintaining plate region proportions.
+  - Batch export workflows for generating multiple map variants from single configuration.
+  - Title and attribution text rendering with configurable fonts, sizes, and alignment.
+  - Interactive viewer integration via `map_plate` command for immediate visual feedback.
+  - Template system for reusable map plate configurations across different datasets.
+  - Professional-grade output suitable for publication, presentation, and print media.
+  - Python API: `render_map_plate(terrain, layout_config, output_path)` with full customization.
+  - Comprehensive test suite: `test_map_plate_layout.py`, `test_legend_generation.py`, `test_plate_export.py`.
+
+### Documentation
+- Added map plate compositor guide with layout examples and best practices.
+- Updated creator workflow documentation with template library and styling reference.
+
+## [1.9.8] - Cloud-Native Data & COG Streaming
+
+### Added
+- **Phase 3 / M6 — COG Streaming (Cloud-Optimized GeoTIFF)**
+  - P3.1: HTTP range request adapter enabling efficient remote tile access without full file download.
+  - P3.2: IFD (Image File Directory) parsing with automatic overview selection for optimal LOD streaming.
+  - P3.3: LRU (Least Recently Used) cache with configurable memory budget preventing unbounded growth.
+  - Native COG decoder with `reqwest`-based HTTP client for range reads (bytes=start-end headers).
+  - Rasterio fallback path for comprehensive format support when native decoder unavailable.
+  - Speculative prefetch strategies reducing latency on sequential tile access patterns.
+  - Aggressive caching layer with hit/miss statistics exposed for monitoring and tuning.
+  - Deterministic tile decode ensuring reproducible results across cache states.
+  - Memory budget enforcement preventing OOM on large-scale streaming operations.
+  - Overview pyramid integration selecting appropriate resolution based on viewport and LOD requirements.
+  - Python CLI demo: `cog_streaming_demo.py` demonstrating remote DEM streaming without local copy.
+  - Comprehensive test suite: `test_cog_range_read.py`, `test_cog_overviews.py`, `test_cog_cache_eviction.py`.
+
+### Performance
+- Streamed datasets render without pre-tiling or full file download, enabling continent-scale terrain from cloud storage.
+- Range request optimization reduces bandwidth consumption by fetching only visible tiles.
+- LRU cache provides sub-millisecond tile retrieval on cache hits.
+
+### Documentation
+- Added COG streaming architecture documentation with cache behavior and prefetch strategies.
+- Updated data ingestion pipeline guide with cloud-native workflow examples.
+
+## [1.9.7] - Terrain Scale & Clipmap Structure
+
+### Added
+- **Phase 2 / P2.1 / M5 — Clipmap Structure (Terrain Scalability)**
+  - Nested-ring clipmap mesh system replacing single-grid terrain draw for true large-scale rendering.
+  - Four-ring clipmap configuration with configurable resolution per ring (default 64x64 vertices).
+  - Automatic LOD selection based on distance from camera with seamless transitions between rings.
+  - Vertex morphing weights for smooth LOD blending preventing popping artifacts at ring boundaries.
+  - Skirt geometry support for crack-free terrain edges and horizon closure.
+  - Triangle budget optimization achieving 99.9% reduction versus full-resolution DEM (10,240 triangles vs 13M+).
+  - Meets P2.1 exit criteria: ≥40% triangle reduction at distance (actual: 92.2% internal reduction).
+  - Integration with existing height mosaic and page table for streaming LOD tile requests.
+  - UV coordinate mapping preserving texture sampling across all clipmap rings.
+  - Center block with high-detail geometry surrounded by progressively coarser rings.
+  - Configurable clipmap extent, ring count, and morph range for quality/performance tuning.
+  - Python CLI demo: `clipmap_demo.py` with detailed mesh statistics and LOD verification.
+  - Comprehensive test coverage: `test_clipmap_structure.py` validating geometry, LOD reduction, and seam correctness.
+
+### Performance
+- Terrain triangle count reduced from 13.5M to 10K triangles (99.9% reduction) while maintaining visual quality.
+- Stable per-frame triangle budget regardless of terrain size, enabling continental-scale rendering.
+
+### Documentation
+- Added clipmap configuration reference with ring layout diagrams.
+- Updated terrain rendering pipeline documentation with LOD selection and morphing details.
+
+## [1.9.6] - TAA Foundation & Motion Vectors
+
+### Added
+- **Phase 1 — TAA Foundation (Temporal Anti-Aliasing)**
+  - Motion vectors / velocity buffer system enabling temporal reprojection for camera and object motion.
+  - GBuffer velocity channel with shader output capturing per-pixel motion information.
+  - Halton 2,3 sequence jitter for sub-pixel sampling and temporal convergence.
+  - Projection matrix jitter integration for TAA sample distribution.
+  - TAA resolve pass with history color buffer reprojection using depth and camera matrices.
+  - Neighborhood clamping for history rejection preventing ghosting artifacts.
+  - Reactive mask support for overlays and water to handle transparency correctly.
+  - YCoCg color space conversion for improved temporal clamping and reduced color bleeding.
+  - Demonstrable shimmer reduction in thin-feature scenes (power lines, fences, foliage edges).
+  - CLI integration via `--taa` flag with preset support for easy configuration.
+  - Variance reduction metrics vs no-TAA baseline showing measurable quality improvement.
+  - Python tests: `test_motion_vectors.py`, `test_jitter_sequence.py`, `test_taa_convergence.py`, `test_taa_toggle.py`.
+
+### Fixed
+- Camera motion ghosting eliminated through proper motion vector generation.
+- Temporal aliasing on thin geometry reduced via sub-pixel jittering and accumulation.
+
+### Documentation
+- Added TAA usage examples with quality/performance trade-offs.
+- Updated rendering pipeline documentation with motion vector and temporal resolve integration.
+
+## [1.9.5] - Shadow System Productization
+
+### Added
+- **P0.2 / M3 — Shadow Filtering Productization (VSM/EVSM/MSM)**
+  - Production-ready Variance Shadow Maps (VSM), Exponential Variance Shadow Maps (EVSM), and Moment Shadow Maps (MSM) techniques fully integrated and validated.
+  - Aligned Python configuration validation with Rust implementation: VSM, EVSM, and MSM now properly accepted in `ShadowSettings`.
+  - Implemented separable Gaussian blur pass for moment-based shadow maps with configurable kernel size.
+  - Added light bleeding reduction controls: EVSM positive/negative exponents, moment bias parameters, and memory budget enforcement.
+  - CLI shadow technique selection via `--shadow-technique` flag supporting all seven methods: Hard, PCF, PCSS, VSM, EVSM, MSM, CSM.
+  - Forced-edge regression test suite with per-technique validation and penumbra/leak metrics.
+  - Shadow technique A/B comparison renders demonstrating quality differences across all filtering methods.
+  - Memory budget tracking ensures moment-based shadow maps respect ≤512 MiB host-visible memory constraint.
+  - Integration tests for each shadow technique with non-trivial numeric diff validation.
+
+### Fixed
+- Python config validation no longer incorrectly rejects VSM, EVSM, and MSM shadow techniques.
+- Moment blur path properly integrated into shadow pipeline with depth-aware edge preservation.
+
+### Documentation
+- Added shadow technique comparison documentation with quality/performance characteristics.
+- Updated rendering options guide with complete shadow filtering reference.
+
+## [1.9.4] - Sun Ephemeris & Time-of-Day Controls
+
+### Added
+- **P0.3 / M2 — Sun Ephemeris + Time-of-Day Controls**
+  - Deterministic sun position calculation from geographic coordinates and UTC datetime.
+  - Python API: `sun_position(lat, lon, datetime)` returns accurate azimuth and elevation angles.
+  - Viewer/preset configuration keys: `--sun-lat`, `--sun-lon`, `--sun-datetime` for precise solar positioning.
+  - Automatic sun angle computation for realistic lighting at any location and time.
+  - Validation against NOAA solar calculator reference data for accuracy.
+  - Measurable shadow direction changes based on temporal and geographic parameters.
+  - Interactive viewer integration with ephemeris-driven lighting controls.
+
+### Documentation
+- Added sun ephemeris usage examples with coordinate and datetime inputs.
+- Updated viewer documentation with time-of-day lighting configuration.
+
+## [1.9.3] - Transparency & OIT Productization
+
+### Added
+- **P0.1 — Order-Independent Transparency (OIT) Productization**
+  - Unified transparency strategy selection for the main rendering pipeline.
+  - Three OIT modes: Standard alpha blending, Weighted Blended OIT (WBOIT), and Dual-Source blending with automatic fallback.
+  - Dual-source OIT renderer with hardware detection and WBOIT fallback (`src/core/dual_source_oit.rs`).
+  - Integration of vector overlays and multi-layer transparent draw calls through unified OIT compositor.
+  - Python API: `enable_oit()` method for programmatic transparency mode control.
+  - Transparency modes exposed via `DualSourceOITMode` enum (Disabled, DualSource, WBOITFallback, Automatic).
+  - Backend-specific hardware detection for dual-source blending support across Vulkan, Metal, and DX12.
+  - Improved rendering quality for overlapping transparent surfaces (water, volumetrics, vector overlays).
+
+### Documentation
+- Added transparency/OIT usage examples and API reference.
+- Updated rendering pipeline documentation with OIT integration details.
+
+## [1.9.2] - Camera Animation System
+
+### Added
+- **Feature C: Camera Path + Keyframe Animation**
+  - Keyframe-based camera animation system with cubic Hermite interpolation.
+  - Interactive preview in the viewer and offline rendering to PNG sequences.
+  - Direct MP4 video export via ffmpeg integration.
+  - Dynamic sun lighting that follows the camera for dramatic effect.
+  - `CameraAnimation` Python API for programmatic path creation.
+  - Three pre-built animation types: `orbit`, `flyover`, `sunrise`.
+  - Example: `examples/camera_animation_demo.py`.
+
+## [1.9.1] - Snapshot Refactoring & Cleanup
+
+### Changed
+- Refactored snapshot rendering to separate it from window rendering.
+- Removed HUD overlay to simplify viewer.
+- Removed unused large data file `glad_cropland_2019.tif`.
+- Updated `fuji_labels.png` asset.
+
+## [1.9.0] - Terrain Labels & Fuji Demo
+
+### Added
+- **Terrain Labels System** — Support for screen-space text labels anchored to world coordinates.
+  - Rendered via a font atlas (default: `assets/fonts/default_atlas.png`).
+  - Screen-space rendering with depth occlusion support.
+  - IPC commands: `add_label`, `clear_labels`, `set_labels_enabled`, `load_label_atlas`.
+- **Mount Fuji Labels Demo** (`examples/fuji_labels_demo.py`)
+  - Demonstrates loading OSM place names from a GeoPackage and overlaying them on a 30m DEM of Mount Fuji.
+  - Features high-quality PBR rendering presets, tonemapping, and depth-of-field integration.
+  - Usage: `python examples/fuji_labels_demo.py --preset high_quality`
+
+
+
+## [1.8.0] - Draped Terrain Overlays
+
+### Added
+- **Draped Terrain Overlays (Option A)** — Full implementation of terrain overlay system with lit/shadowed texture overlays
+  - Overlay textures sampled in terrain UV space and blended into albedo before lighting
+  - Overlays receive full PBR lighting: sun diffuse, shadows, ambient occlusion
+  - Multiple overlay layers with deterministic stacking order (z_order)
+  - Three blend modes: Normal (alpha blend), Multiply (darken), Overlay (Photoshop-style contrast)
+  - Per-layer opacity, visibility, and extent controls
+  - Global overlay opacity multiplier for quick adjustments
+  - Overlay system disabled by default (existing behavior preserved)
+  - GPU resources: Per-layer textures + composite texture (Rgba8UnormSrgb)
+  - Memory budget: ~80 MB for 4 layers at 2k resolution (well within 512 MiB limit)
+  - **Rust API**: `add_overlay_raster()`, `add_overlay_image()`, `remove_overlay()`, `set_overlay_visible()`, `set_overlay_opacity()`, `list_overlays()`, `overlay_count()`, `set_global_overlay_opacity()`, `set_overlays_enabled()`
+  - **IPC Commands**: `load_overlay`, `remove_overlay`, `set_overlay_visible`, `set_overlay_opacity`, `set_global_overlay_opacity`, `set_overlays_enabled`, `list_overlays`
+  - **Python API**: `OverlaySettings`, `OverlayLayerConfig`, `OverlayBlendMode` in `terrain_params.py`
+
+- **Swiss Terrain Land Cover Viewer Example** (`examples/swiss_terrain_landcover_viewer.py`)
+  - Interactive 3D viewer for Switzerland DEM with land cover classification overlay
+  - Land cover resampled to match DEM resolution via rasterio/GDAL
+  - EPSG:3035 (LAEA Europe) projection support
+  - Four high-quality snapshot presets (hq1-hq4) with varying effects
+  - Automatic legend generation with transparent background
+  - Demonstrates draped overlay integration with full PBR lighting
+
+### Documentation
+- Added `docs/terrain_overlays.rst` — User guide for overlay system
+- Updated `docs/plan_overlays_option_a_draped_textures.md` — Full implementation plan
+
+### Fixed
+- Removed unused import warning for `ViewerTerrainPbrConfig` in terrain module
+- Suppressed dead code warning for `BloomCompositeUniforms` (reserved for future bloom composite pass)
+
+## [1.7.0] - Interactive Viewer Post-Processing Pipeline
+
+### Added
+- **P5 — Volumetric Fog + Light Shafts**
+  - Height-based fog with exponential density falloff and configurable absorption/scattering
+  - God rays (volumetric shadows) via shadow map sampling during ray march
+  - Henyey-Greenstein phase function for realistic single-scattering
+  - Half-resolution rendering option with bilateral depth-aware upsampling
+  - CLI: `--volumetrics --vol-mode height --vol-density 0.02 --vol-light-shafts --vol-shaft-intensity 2.0`
+
+- **P4 — Motion Blur (Temporal Accumulation)**
+  - Camera motion blur via multi-frame temporal accumulation across shutter interval
+  - Configurable sample count (8-32), shutter angle, and camera delta parameters
+  - Accumulation buffer (Rgba32Float) with final resolve pass
+  - CLI: `--motion-blur --mb-samples 16 --mb-shutter-angle 180 --mb-cam-phi-delta 5`
+
+- **P3 — Depth of Field (Separable Blur)**
+  - Circle of Confusion (CoC) calculation with configurable f-stop, focus distance, focal length
+  - Two-pass separable Gaussian blur weighted by CoC
+  - Tilt-shift support via tilted focal plane (pitch/yaw parameters)
+  - Quality presets (low=4, medium=8, high=16 samples)
+  - CLI: `--dof --dof-f-stop 2.8 --dof-focus-distance 300 --dof-quality high`
+
+- **P2 — Barrel Distortion + Chromatic Aberration**
+  - Brown-Conrady barrel/pincushion distortion model
+  - Radial RGB split for chromatic aberration effect
+  - Edge clamping to prevent sampling outside texture bounds
+  - CLI: `--lens-effects --lens-distortion 0.15 --lens-ca 0.03 --lens-vignette 0.3`
+
+- **P1 — Full-Screen Post-Process Infrastructure**
+  - Reusable post-process pass with ping-pong textures for UV-remapping effects
+  - Full-screen triangle vertex shader with screen-space uniforms
+  - Integration point in ViewerTerrainScene::render() after main pass
+  - Bit-exact passthrough when all effects disabled
+
+### Documentation
+- Extended `docs/pbm_pom_viewer.md` with comprehensive P1-P5 post-processing examples
+- Added combined scene examples demonstrating full post-processing stack
+
+## [1.6.0] - P4 Motion Blur
+
+### Added
+- Temporal accumulation motion blur for camera movement
+- Multi-frame render loop with camera interpolation across shutter interval
+- Configurable shutter angle and sample count
+
+## [1.5.0] - P3 Depth of Field
+
+### Added
+- Separable blur DoF with Circle of Confusion calculation
+- Tilt-shift focal plane support for miniature effects
+- Quality presets for blur kernel radius
+
+## [1.4.0] - P2 Lens Effects
+
+### Added
+- Barrel distortion and chromatic aberration post-process effects
+- Vignette integration with lens effects pass
+
+## [1.3.0] - P1 Post-Process Infrastructure
+
+### Added
+- Full-screen post-process pass infrastructure
+- Ping-pong texture management for multi-pass effects
+- Screen-space uniform buffer for lens parameters
 
 ## [1.2.0] - QA, Memory Budget Enforcement, and IBL Refresh
 

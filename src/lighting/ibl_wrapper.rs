@@ -14,7 +14,6 @@ use crate::util::memory_budget;
 
 /// Shared GPU handles consumed by the terrain renderer
 /// Shared IBL GPU resources. Some fields are not yet read by all code paths; keep them for future integration.
-#[allow(dead_code)]
 pub(crate) struct IblGpuResources {
     pub irradiance_view: Arc<wgpu::TextureView>,
     pub specular_view: Arc<wgpu::TextureView>,
@@ -24,7 +23,6 @@ pub(crate) struct IblGpuResources {
 }
 
 /// Cached GPU state for IBL. Fields may be unused in some builds while plumbing lands.
-#[allow(dead_code)]
 pub(crate) struct IblGpuState {
     device: Arc<wgpu::Device>,
     quality: crate::core::ibl::IBLQuality,
@@ -41,7 +39,6 @@ pub struct IBL {
     pub(crate) hdr_image: Option<Arc<crate::formats::hdr::HdrImage>>,
     pub(crate) quality: crate::core::ibl::IBLQuality,
     /// Auto-select IBL quality by adapter; unused in some code paths until quality negotiation is wired globally.
-    #[allow(dead_code)]
     pub(crate) use_auto_quality: bool,
     pub(crate) gpu_state: Arc<Mutex<Option<IblGpuState>>>,
     pub(crate) base_resolution: u32,
@@ -53,7 +50,7 @@ impl IBL {
     /// Create IBL from HDR environment map
     ///
     /// Args:
-    ///     path: Path to HDR file (.hdr or .exr)
+    ///     path: Path to HDR file (.hdr, .rgbe, or .exr)
     ///     intensity: Light intensity multiplier (default: 1.0)
     ///     rotate_deg: Rotation in degrees (default: 0.0)
     ///     quality: Quality level: "low", "medium", "high", "ultra", or "auto" (default: "auto")
@@ -62,7 +59,7 @@ impl IBL {
     ///     IBL object with prefiltered environment maps
     ///
     /// Note:
-    ///     When quality="auto", the tier is selected based on GPU type (iGPU → Low, discrete → High)
+    ///     When quality="auto", the tier is selected based on GPU type (iGPU -> Low, discrete -> High)
     #[staticmethod]
     #[pyo3(signature = (path, intensity=1.0, rotate_deg=0.0, quality="auto"))]
     pub fn from_hdr(path: &str, intensity: f32, rotate_deg: f32, quality: &str) -> PyResult<Self> {
@@ -78,7 +75,7 @@ impl IBL {
 
         // Parse quality level (or use default for auto)
         let quality_level = match quality_str.as_str() {
-            "auto" => crate::core::ibl::IBLQuality::Medium, // Placeholder, will be auto-selected
+            "auto" => crate::core::ibl::IBLQuality::Medium, // Auto defaults to Medium until selection is implemented.
             "low" => crate::core::ibl::IBLQuality::Low,
             "medium" => crate::core::ibl::IBLQuality::Medium,
             "high" => crate::core::ibl::IBLQuality::High,
@@ -91,8 +88,22 @@ impl IBL {
             }
         };
 
-        // Load HDR image
-        let hdr_image = crate::formats::hdr::load_hdr(path).map_err(|e| {
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let hdr_image = match ext.as_str() {
+            "hdr" | "rgbe" => crate::formats::load_hdr(path),
+            "exr" => crate::formats::load_exr(path),
+            other => {
+                return Err(pyo3::exceptions::PyIOError::new_err(format!(
+                    "Unsupported environment map format '.{}' for '{}': expected .hdr, .rgbe, or .exr",
+                    other, path
+                )));
+            }
+        }
+        .map_err(|e| {
             pyo3::exceptions::PyIOError::new_err(format!(
                 "Failed to load HDR file '{}': {}",
                 path, e
@@ -255,6 +266,39 @@ impl IBL {
 }
 
 impl IBL {
+    /// Deterministic in-memory environment used by native orchestration APIs
+    /// when callers do not supply an HDR. This is real radiance input uploaded
+    /// through the ordinary IBL pipeline, not a render-result fallback.
+    #[cfg(all(feature = "enable-globe", feature = "extension-module"))]
+    pub(crate) fn neutral_orbis() -> Self {
+        let width = 8;
+        let height = 4;
+        let mut data = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            let t = y as f32 / (height - 1) as f32;
+            let value = 0.08 + 0.22 * (1.0 - t);
+            for _ in 0..width {
+                data.extend_from_slice(&[value, value * 1.02, value * 1.08]);
+            }
+        }
+        let quality = crate::core::ibl::IBLQuality::Low;
+        Self {
+            environment_path: "<orbis-neutral-ibl>".to_string(),
+            intensity: 1.0,
+            rotation_deg: 0.0,
+            hdr_image: Some(Arc::new(crate::formats::hdr::HdrImage {
+                width,
+                height,
+                data,
+            })),
+            quality,
+            use_auto_quality: false,
+            gpu_state: Arc::new(Mutex::new(None)),
+            base_resolution: quality.base_environment_size(),
+            cache_dir: None,
+        }
+    }
+
     /// Get reference to HDR image
     pub fn hdr_image(&self) -> Option<&Arc<crate::formats::hdr::HdrImage>> {
         self.hdr_image.as_ref()
@@ -270,10 +314,30 @@ impl IBL {
         self.rotation_deg.to_radians()
     }
 
+    /// Exact decoded environment-map state uploaded by the terrain renderer.
+    pub(crate) fn anamnesis_bytes(&self) -> Result<Vec<u8>> {
+        let image = self
+            .hdr_image
+            .as_ref()
+            .ok_or_else(|| anyhow!("HDR image data missing for ANAMNESIS identity"))?;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"forge3d.terrain.ibl/v1\0");
+        bytes.extend_from_slice(&image.width.to_le_bytes());
+        bytes.extend_from_slice(&image.height.to_le_bytes());
+        bytes.extend_from_slice(bytemuck::cast_slice(&image.data));
+        bytes.extend_from_slice(&self.intensity.to_bits().to_le_bytes());
+        bytes.extend_from_slice(&self.rotation_deg.to_bits().to_le_bytes());
+        bytes.extend_from_slice(format!("{:?}", self.quality).as_bytes());
+        bytes.push(u8::from(self.use_auto_quality));
+        bytes.extend_from_slice(&self.base_resolution.to_le_bytes());
+        Ok(bytes)
+    }
+
     pub(crate) fn ensure_gpu_resources(
         &self,
         device: &Arc<wgpu::Device>,
         queue: &Arc<wgpu::Queue>,
+        adapter: &wgpu::Adapter,
     ) -> Result<Arc<IblGpuResources>> {
         let mut state_guard = self
             .gpu_state
@@ -285,7 +349,7 @@ impl IBL {
             .as_ref()
             .ok_or_else(|| anyhow!("HDR image data missing for IBL resource upload"))?;
 
-        let adapter_info = crate::core::gpu::ctx().adapter.get_info();
+        let adapter_info = adapter.get_info();
         let mut quality_to_use = if self.use_auto_quality {
             memory_budget::auto_select_ibl_quality(&adapter_info)
         } else {
@@ -384,7 +448,7 @@ impl IBL {
             );
         }
 
-        let mut renderer = crate::core::ibl::IBLRenderer::new(device.as_ref(), quality_to_use);
+        let mut renderer = crate::core::ibl::IBLRenderer::new(device.as_ref(), quality_to_use)?;
         // Apply enforced sizes
         renderer.set_base_resolution(base_face);
         renderer.override_specular_mip_levels(spec_mips);
@@ -493,5 +557,26 @@ fn downgrade_ibl_quality(quality: crate::core::ibl::IBLQuality) -> crate::core::
         High => Medium,
         Medium => Low,
         Low => Low,
+    }
+}
+
+impl IBL {
+    pub(crate) fn configure_screen_space_environment(
+        &self,
+        device: &wgpu::Device,
+        effects: &mut crate::core::screen_space_effects::ScreenSpaceEffectsManager,
+    ) -> Result<()> {
+        let guard = self
+            .gpu_state
+            .lock()
+            .map_err(|_| anyhow!("IBL GPU state mutex poisoned"))?;
+        let state = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("IBL resources must be prepared before CONCORDIA effects"))?;
+        let (_, environment, _) = state._renderer.textures();
+        let environment =
+            environment.ok_or_else(|| anyhow!("IBL specular environment is unavailable"))?;
+        effects.set_environment_texture(device, environment);
+        Ok(())
     }
 }

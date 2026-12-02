@@ -2,7 +2,7 @@
 //!
 //! Provides structured access to GPU device capabilities, limits, and features.
 
-use super::gpu::ctx;
+use super::gpu::{try_ctx_generation, GpuContext};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -51,7 +51,11 @@ pub struct DeviceCaps {
 impl DeviceCaps {
     /// Create DeviceCaps from current GPU context
     pub fn from_current_device() -> PyResult<Self> {
-        let g = ctx();
+        let g = try_ctx_generation()?;
+        Ok(Self::from_context(&g))
+    }
+
+    pub(crate) fn from_context(g: &GpuContext) -> Self {
         let adapter_info = g.adapter.get_info();
         let device_limits = g.device.limits();
 
@@ -90,10 +94,10 @@ impl DeviceCaps {
         let (max_texture_array_layers, max_sampler_array_size, vertex_shader_array_support) =
             Self::detect_array_limits(&adapter_info.backend, &device_limits);
 
-        Ok(DeviceCaps {
+        DeviceCaps {
             backend: format!("{:?}", adapter_info.backend).to_lowercase(),
             adapter_name: adapter_info.name.clone(),
-            device_name: adapter_info.name.clone(), // Same as adapter for now
+            device_name: adapter_info.name.clone(), // Matches adapter name in wgpu.
             max_texture_dimension_2d: device_limits.max_texture_dimension_2d,
             max_buffer_size: device_limits.max_buffer_size,
             msaa_supported,
@@ -104,7 +108,7 @@ impl DeviceCaps {
             max_sampler_array_size,
             vertex_shader_array_support,
             float32_filterable,
-        })
+        }
     }
 
     /// Detect backend-specific array limits

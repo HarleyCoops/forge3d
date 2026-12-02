@@ -11,11 +11,14 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any
+
+from _import_shim import ensure_repo_import
+
+ensure_repo_import()
 
 import forge3d.terrain_pbr_pom as _impl  # type: ignore[import]
-from forge3d.terrain_pbr_pom import render_sunrise_to_noon_sequence
 
+# P0.3/M2: Sun ephemeris - calculate realistic sun position from location and time
 
 # Re-export selected symbols for tests and external callers
 DEFAULT_DEM = _impl.DEFAULT_DEM
@@ -35,11 +38,22 @@ def _build_renderer_config(args: argparse.Namespace):
     return _impl._build_renderer_config(args)
 
 
+def _require_sun_position():
+    try:
+        from forge3d import sun_position as _sun_position
+    except Exception as exc:
+        raise SystemExit(
+            "Error: sun ephemeris requested but sun_position is unavailable. "
+            "Rebuild the extension with `maturin develop --release`."
+        ) from exc
+    return _sun_position
+
+
 def _apply_json_preset(args: argparse.Namespace, preset_path: Path, cli_explicit: set[str] | None = None) -> None:
     """Apply JSON preset file parameters to args namespace.
-    
+
     CLI arguments take precedence over preset values (for overrides like --unsharp-strength 0.0).
-    
+
     Args:
         args: Parsed arguments namespace
         preset_path: Path to JSON preset file
@@ -47,15 +61,16 @@ def _apply_json_preset(args: argparse.Namespace, preset_path: Path, cli_explicit
     """
     if cli_explicit is None:
         cli_explicit = set()
-    
+    cli_explicit = set(cli_explicit) | set(getattr(args, "_explicit_cli_args", set()))
+
     with open(preset_path) as f:
         preset = json.load(f)
-    
+
     cli_params = preset.get("cli_params", {})
-    
+
     # Map preset keys to args attribute names (and CLI flag names for detection)
     param_map = {
-        "dem": ("dem", "--dem"), "hdr": ("hdr", "--hdr"), 
+        "dem": ("dem", "--dem"), "hdr": ("hdr", "--hdr"),
         "size": ("size", "--size"), "msaa": ("msaa", "--msaa"),
         "z_scale": ("z_scale", "--z-scale"), "cam_radius": ("cam_radius", "--cam-radius"),
         "cam_phi": ("cam_phi", "--cam-phi"), "cam_theta": ("cam_theta", "--cam-theta"),
@@ -64,29 +79,40 @@ def _apply_json_preset(args: argparse.Namespace, preset_path: Path, cli_explicit
         "sun_intensity": ("sun_intensity", "--sun-intensity"),
         "gi": ("gi", "--gi"),
         "sun_azimuth": ("sun_azimuth", "--sun-azimuth"), "sun_elevation": ("sun_elevation", "--sun-elevation"),
-        "shadows": ("shadows", "--shadows"), "cascades": ("cascades", "--cascades"),
+        # P0.3/M2: Sun ephemeris config keys
+        "sun_lat": ("sun_lat", "--sun-lat"), "sun_lon": ("sun_lon", "--sun-lon"),
+        "sun_datetime": ("sun_datetime", "--sun-datetime"),
+        "shadow_technique": ("shadow_technique", "--shadow-technique"),
+        "shadows": ("shadow_technique", "--shadows"),  # alias maps to shadow_technique
+        "cascades": ("cascades", "--cascades"),
         "colormap": ("colormap", "--colormap"), "colormap_strength": ("colormap_strength", "--colormap-strength"),
         "albedo_mode": ("albedo_mode", "--albedo-mode"), "normal_strength": ("normal_strength", "--normal-strength"),
         "lambert_contrast": ("lambert_contrast", "--lambert-contrast"), "unsharp_strength": ("unsharp_strength", "--unsharp-strength"),
         "detail_strength": ("detail_strength", "--detail-strength"), "detail_sigma_px": ("detail_sigma_px", "--detail-sigma-px"),
+        "detail_fade_start": ("detail_fade_start", "--detail-fade-start"), "detail_fade_end": ("detail_fade_end", "--detail-fade-end"),
         # P6.1: Color space correctness toggles
         "colormap_srgb": ("colormap_srgb", "--colormap-srgb"),
         "output_srgb_eotf": ("output_srgb_eotf", "--output-srgb-eotf"),
+        # P0.1/M1: OIT
+        "oit": ("oit", "--oit"),
+        # P1.4: TAA
+        "taa": ("taa", "--taa"),
+        "taa_history_weight": ("taa_history_weight", "--taa-history-weight"),
     }
-    
+
     # Get the project root for resolving relative paths
     project_root = Path(__file__).parent.parent
-    
-    for preset_key, (arg_name, cli_flag) in param_map.items():
+
+    for preset_key, (arg_name, _cli_flag) in param_map.items():
         if preset_key not in cli_params:
             continue
-        
+
         # Skip if this arg was explicitly set on CLI
         if arg_name in cli_explicit:
             continue
-            
+
         val = cli_params[preset_key]
-        
+
         # Handle path types
         if preset_key in ("dem", "hdr"):
             val = project_root / val
@@ -96,18 +122,37 @@ def _apply_json_preset(args: argparse.Namespace, preset_path: Path, cli_explicit
             # gi is a list like ["ibl"], convert to comma-separated string
             if isinstance(val, list):
                 val = ",".join(val)
-        
+
         # Set the value
         setattr(args, arg_name, val)
-    
+
     # Handle detail_normals section
     detail_normals = preset.get("detail_normals", {})
     if detail_normals.get("enabled", False):
         detail_path = detail_normals.get("detail_normal_path")
-        if detail_path:
+        if detail_path and "detail_normals" not in cli_explicit:
             args.detail_normals = project_root / detail_path
-        if "detail_strength" in detail_normals:
-            args.detail_strength = detail_normals["detail_strength"]
+        for key, arg_name in (("detail_strength", "detail_strength"),
+                              ("detail_sigma_px", "detail_sigma_px"),
+                              ("fade_start", "detail_fade_start"),
+                              ("fade_end", "detail_fade_end")):
+            if key in detail_normals and arg_name not in cli_explicit:
+                setattr(args, arg_name, detail_normals[key])
+
+
+def _was_cli_set(args_or_name: argparse.Namespace | str, arg_name: str | None = None) -> bool:
+    """Check if an argument was explicitly set on the command line."""
+    import sys
+
+    if arg_name is None:
+        arg_name = str(args_or_name)
+
+    # Map arg_name to CLI flag variants
+    flag_variants = [
+        f"--{arg_name.replace('_', '-')}",
+        f"--{arg_name}",
+    ]
+    return any(flag in sys.argv for flag in flag_variants)
 
 
 def _parse_args() -> argparse.Namespace:
@@ -120,7 +165,12 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Render a forge3d PBR terrain from a GeoTIFF DEM.",
     )
-    parser.add_argument("--dem", type=Path, default=DEFAULT_DEM, help="Path to a GeoTIFF DEM.")
+    parser.add_argument(
+        "--dem",
+        type=Path,
+        default=DEFAULT_DEM,
+        help="Path to a GeoTIFF DEM or a .npy heightmap.",
+    )
     parser.add_argument("--hdr", type=Path, default=DEFAULT_HDR, help="Path to an environment HDR image.")
     parser.add_argument("--ibl-res", type=int, default=256, help="IBL cubemap base resolution.")
     parser.add_argument("--ibl-cache", type=Path, help="Directory used to persist precomputed IBL results.")
@@ -148,6 +198,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--sun-azimuth", type=float, help="Sun azimuth angle in degrees.")
     parser.add_argument("--sun-elevation", type=float, help="Sun elevation angle in degrees.")
     parser.add_argument("--sun-intensity", type=float, help="Sun light intensity multiplier.")
+    # P0.3/M2: Sun ephemeris config keys
+    parser.add_argument("--sun-lat", type=float, default=None,
+                        help="Observer latitude for ephemeris calculation (-90 to 90).")
+    parser.add_argument("--sun-lon", type=float, default=None,
+                        help="Observer longitude for ephemeris calculation (-180 to 180).")
+    parser.add_argument("--sun-datetime", type=str, default=None,
+                        help="UTC datetime for ephemeris (ISO 8601: YYYY-MM-DDTHH:MM:SS).")
     parser.add_argument(
         "--sun-color",
         type=float,
@@ -236,15 +293,23 @@ def _parse_args() -> argparse.Namespace:
         help="High-level preset (studio_pbr, outdoor_sun, toon_viz, rainier_showcase, rainier_relief).",
     )
     parser.add_argument(
+        "--shadow-technique",
+        dest="shadow_technique",
+        type=str,
+        choices=["none", "hard", "pcf", "pcss", "vsm", "evsm", "msm"],
+        help=(
+            "P0.2/M3: Shadow filtering technique. "
+            "none=disabled, hard=single-sample, pcf=percentage-closer filtering, "
+            "pcss=percentage-closer soft shadows, vsm=variance shadow maps, "
+            "evsm=exponential variance shadow maps, msm=moment shadow maps. "
+            "VSM/EVSM/MSM use moment-based filtering for soft shadows with configurable leak control."
+        ),
+    )
+    parser.add_argument(
         "--shadows",
         type=str,
-        choices=["none", "hard", "pcf", "pcss"],
-        help=(
-            "Shadow technique for terrain rendering. "
-            "Supported: none, hard, pcf, pcss. "
-            "NOT supported: vsm, evsm, msm, csm (moment-based shadows not implemented for terrain). "
-            "'none' disables shadows."
-        ),
+        choices=["none", "hard", "pcf", "pcss", "vsm", "evsm", "msm"],
+        help="Alias for --shadow-technique (deprecated, use --shadow-technique instead).",
     )
     parser.add_argument("--shadow-map-res", dest="shadow_map_res", type=int, help="Shadow map resolution.")
     parser.add_argument("--cascades", type=int, help="Cascade count for cascaded shadow maps.")
@@ -340,6 +405,14 @@ def _parse_args() -> argparse.Namespace:
         default=3.0,
         help="P6: Gaussian sigma used to generate detail normals (for metadata).",
     )
+    parser.add_argument(
+        "--detail-fade-start", type=float, default=None,
+        help="DEM detail starts fading at this camera-to-fragment distance in world units (default: 50).",
+    )
+    parser.add_argument(
+        "--detail-fade-end", type=float, default=None,
+        help="DEM detail is zero past this camera-to-fragment distance in world units (default: 200). Set beyond the terrain viewing distance.",
+    )
     # P6: Render mode for validator
     parser.add_argument(
         "--render",
@@ -359,8 +432,51 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="P6.1: Use exact linear_to_srgb() for output encoding instead of pow-gamma.",
     )
+    # P0.1/M1: Order-Independent Transparency
+    parser.add_argument(
+        "--oit",
+        type=str,
+        choices=["auto", "wboit", "dual_source", "off"],
+        default=None,
+        help="P0.1: OIT mode for transparent surfaces ('auto', 'wboit', 'dual_source', 'off'). Default: off.",
+    )
+    # P1.4: Temporal Anti-Aliasing
+    parser.add_argument(
+        "--taa",
+        action="store_true",
+        default=False,
+        help="P1.4: Enable Temporal Anti-Aliasing (TAA) for reduced aliasing and shimmer.",
+    )
+    parser.add_argument(
+        "--taa-history-weight",
+        type=float,
+        default=0.9,
+        help="P1.4: TAA history blend factor (0.0-0.99). Higher = more temporal stability but more ghosting.",
+    )
+    # Scene Bundle (.forge3d)
+    parser.add_argument(
+        "--save-bundle",
+        type=Path,
+        default=None,
+        help="Save the current scene to a .forge3d bundle directory.",
+    )
+    parser.add_argument(
+        "--load-bundle",
+        type=Path,
+        default=None,
+        help="Load a scene from a .forge3d bundle directory. Overrides --preset; explicit CLI args still take precedence.",
+    )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    import sys
+
+    explicit_args = set()
+    argv_flags = set(arg.split("=", 1)[0] for arg in sys.argv[1:] if arg.startswith("--"))
+    for action in parser._actions:
+        if any(option in argv_flags for option in action.option_strings):
+            explicit_args.add(action.dest)
+    setattr(args, "_explicit_cli_args", explicit_args)
+    return args
 
 
 def main() -> int:
@@ -372,6 +488,32 @@ def main() -> int:
 
     args = _parse_args()
 
+    # Handle --load-bundle: load scene from bundle, apply preset from bundle
+    if args.load_bundle:
+        from forge3d.bundle import load_bundle, is_bundle
+        bundle_path = Path(args.load_bundle)
+        if not is_bundle(bundle_path):
+            raise SystemExit(f"Error: Not a valid bundle: {bundle_path}")
+        print(f"[BUNDLE] Loading scene from: {bundle_path}")
+        bundle = load_bundle(bundle_path)
+
+        # Apply bundle settings (CLI args still take precedence)
+        if bundle.dem_path and not _was_cli_set("dem"):
+            args.dem = bundle.dem_path
+        if bundle.hdr_path and not _was_cli_set("hdr"):
+            args.hdr = bundle.hdr_path
+        if bundle.preset:
+            # Apply preset from bundle (CLI args override)
+            for key, val in bundle.preset.items():
+                arg_name = key.replace("-", "_")
+                if hasattr(args, arg_name) and not _was_cli_set(arg_name):
+                    setattr(args, arg_name, val)
+        if bundle.manifest.terrain:
+            if bundle.manifest.terrain.domain and not _was_cli_set("colormap_domain"):
+                args.colormap_domain = list(bundle.manifest.terrain.domain)
+            if bundle.manifest.terrain.colormap and not _was_cli_set("colormap"):
+                args.colormap = bundle.manifest.terrain.colormap
+
     # Handle JSON preset file (--preset path/to/preset.json)
     if args.preset and (args.preset.endswith('.json') or '/' in args.preset or '\\' in args.preset):
         preset_path = Path(args.preset)
@@ -381,7 +523,7 @@ def main() -> int:
         if not preset_path.exists():
             raise SystemExit(f"Error: Preset file not found: {preset_path}")
         print(f"[PRESET] Loading JSON preset: {preset_path}")
-        
+
         # Detect which args were explicitly set on CLI (so they override preset)
         cli_explicit = set()
         cli_flag_to_arg = {
@@ -391,23 +533,47 @@ def main() -> int:
             "--sun-intensity": "sun_intensity", "--z-scale": "z_scale",
             "--cam-radius": "cam_radius", "--cam-phi": "cam_phi", "--cam-theta": "cam_theta",
             "--unsharp-strength": "unsharp_strength", "--detail-strength": "detail_strength",
+            "--detail-normals": "detail_normals", "--detail-sigma-px": "detail_sigma_px",
+            "--detail-fade-start": "detail_fade_start", "--detail-fade-end": "detail_fade_end",
             "--colormap-strength": "colormap_strength", "--normal-strength": "normal_strength",
             "--lambert-contrast": "lambert_contrast", "--msaa": "msaa",
-            "--shadows": "shadows", "--cascades": "cascades",
+            "--shadow-technique": "shadow_technique", "--shadows": "shadow_technique",
+            "--cascades": "cascades",
             "--albedo-mode": "albedo_mode", "--colormap": "colormap",
             # P6.1: Color space correctness toggles
             "--colormap-srgb": "colormap_srgb", "--output-srgb-eotf": "output_srgb_eotf",
+            # P0.3/M2: Sun ephemeris
+            "--sun-lat": "sun_lat", "--sun-lon": "sun_lon", "--sun-datetime": "sun_datetime",
         }
         import sys
         for flag, arg_name in cli_flag_to_arg.items():
             if flag in sys.argv:
                 cli_explicit.add(arg_name)
-        
+
         _apply_json_preset(args, preset_path, cli_explicit)
         args.preset = None  # Clear so it doesn't interfere with high-level preset logic
-        
+
         # Log resolved GI modes after preset application
         print(f"[GI] modes={args.gi}")
+
+    # P0.2/M3: Handle --shadows as alias for --shadow-technique
+    # --shadow-technique takes precedence if both are set
+    if getattr(args, "shadow_technique", None) is None and getattr(args, "shadows", None) is not None:
+        args.shadow_technique = args.shadows
+
+    # P0.3/M2: Compute sun position from ephemeris if location/time provided
+    if args.sun_lat is not None and args.sun_lon is not None and args.sun_datetime is not None:
+        try:
+            sun_position = _require_sun_position()
+            pos = sun_position(args.sun_lat, args.sun_lon, args.sun_datetime)
+            args.sun_azimuth = pos.azimuth
+            args.sun_elevation = pos.elevation
+            print(f"[SUN EPHEMERIS] lat={args.sun_lat}, lon={args.sun_lon}, datetime={args.sun_datetime}")
+            print(f"  -> azimuth={pos.azimuth:.1f}°, elevation={pos.elevation:.1f}°")
+            if not pos.is_daytime():
+                print("  Warning: Sun is below horizon (nighttime)")
+        except Exception as e:
+            print(f"Warning: Failed to compute sun ephemeris: {e}")
 
     # Basic validation for a few key numeric flags (delegating the rest).
     if not 0.0 <= args.colormap_strength <= 1.0:
@@ -430,7 +596,43 @@ def main() -> int:
         os.environ["VF_COLOR_DEBUG_MODE"] = str(debug_mode)
         print(f"[DEBUG] Setting VF_COLOR_DEBUG_MODE={debug_mode}")
 
-    return _impl.run(args)
+    # Run the rendering
+    result = _impl.run(args)
+
+    # Handle --save-bundle: save scene to bundle after rendering
+    if args.save_bundle:
+        from forge3d.bundle import save_bundle
+        bundle_path = Path(args.save_bundle)
+        print(f"[BUNDLE] Saving scene to: {bundle_path}")
+
+        # Collect current settings as preset
+        preset = {
+            "z_scale": getattr(args, "z_scale", 2.0),
+            "cam_radius": getattr(args, "cam_radius", None),
+            "cam_phi": getattr(args, "cam_phi", None),
+            "cam_theta": getattr(args, "cam_theta", None),
+            "cam_fov": getattr(args, "cam_fov", None),
+            "exposure": getattr(args, "exposure", 1.0),
+            "ibl_intensity": getattr(args, "ibl_intensity", 1.0),
+            "colormap": getattr(args, "colormap", "terrain"),
+            "colormap_strength": getattr(args, "colormap_strength", 0.5),
+            "normal_strength": getattr(args, "normal_strength", 1.0),
+        }
+        # Remove None values
+        preset = {k: v for k, v in preset.items() if v is not None}
+
+        save_bundle(
+            bundle_path,
+            name=bundle_path.stem,
+            dem_path=args.dem if args.dem else None,
+            colormap_name=getattr(args, "colormap", None),
+            domain=tuple(args.colormap_domain) if getattr(args, "colormap_domain", None) else None,
+            preset=preset,
+            hdr_path=args.hdr if args.hdr else None,
+        )
+        print(f"[BUNDLE] Saved: {bundle_path}")
+
+    return result
 
 
 if __name__ == "__main__":  # pragma: no cover

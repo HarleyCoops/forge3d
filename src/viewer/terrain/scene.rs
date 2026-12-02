@@ -1,33 +1,95 @@
 // src/viewer/terrain/scene.rs
 // Terrain scene management for the interactive viewer
 
+use super::denoise::DenoisePass;
 use super::render::TerrainUniforms;
 use super::shader::TERRAIN_SHADER;
+use super::vector_overlay::{VectorOverlayLayer, VectorOverlayStack};
+use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
+use crate::shadows::{CsmConfig, CsmRenderer};
 use anyhow::Result;
+use glam::{DVec2, DVec3, Vec3};
 use std::sync::Arc;
-use wgpu::util::DeviceExt;
+
+/// P0.1/M1: WBOIT compose shader for final compositing of accumulation buffers
+const WBOIT_COMPOSE_SHADER: &str = r#"
+// WBOIT Compose Shader - composites accumulation buffers to final output
+
+@group(0) @binding(0)
+var color_accumulation: texture_2d<f32>;
+
+@group(0) @binding(1)
+var reveal_accumulation: texture_2d<f32>;
+
+@group(0) @binding(2)
+var tex_sampler: sampler;
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    var out: VertexOutput;
+    // Generate fullscreen triangle
+    let x = f32((vertex_index << 1u) & 2u) * 2.0 - 1.0;
+    let y = f32(vertex_index & 2u) * 2.0 - 1.0;
+    out.clip_position = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x, -y) * 0.5 + 0.5;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let accum_color = textureSample(color_accumulation, tex_sampler, in.uv);
+    let reveal = textureSample(reveal_accumulation, tex_sampler, in.uv).r;
+    
+    let epsilon = 1e-5;
+    var final_color: vec3<f32>;
+    if (accum_color.a > epsilon) {
+        final_color = accum_color.rgb / accum_color.a;
+    } else {
+        final_color = vec3<f32>(0.0);
+    }
+    
+    let final_alpha = 1.0 - reveal;
+    return vec4<f32>(final_color, final_alpha);
+}
+"#;
 
 /// Stored terrain data for interactive viewer rendering
 pub struct ViewerTerrainData {
     pub heightmap: Vec<f32>,
     pub dimensions: (u32, u32),
     pub domain: (f32, f32),
-    pub heightmap_texture: wgpu::Texture,
+    pub revision: u64,
+    pub raster_info: crate::gis::types::RasterInfo,
+    /// Absolute viewer-world X/Z origin: `(map X, -map Y)`. An Earth-geographic
+    /// DEM uses local metres instead, with its north-west corner at zero.
+    pub world_origin_xz: DVec2,
+    /// Positive physical viewer-world X/Z span.
+    pub world_span_xz: DVec2,
+    pub georeferencing_fallback: bool,
+    pub _heightmap_texture: TrackedTexture,
     pub heightmap_view: wgpu::TextureView,
-    pub vertex_buffer: wgpu::Buffer,
-    pub index_buffer: wgpu::Buffer,
+    pub vertex_buffer: TrackedBuffer,
+    pub index_buffer: TrackedBuffer,
     pub index_count: u32,
-    pub uniform_buffer: wgpu::Buffer,
+    pub(super) masked_geometry: bool,
+    pub uniform_buffer: TrackedBuffer,
     pub bind_group: wgpu::BindGroup,
     // Camera
     pub cam_radius: f32,
     pub cam_phi_deg: f32,
     pub cam_theta_deg: f32,
     pub cam_fov_deg: f32,
+    pub cam_target: DVec3,
     // Sun/lighting
     pub sun_azimuth_deg: f32,
     pub sun_elevation_deg: f32,
     pub sun_intensity: f32,
+    pub sun_source: String,
     pub ambient: f32,
     // Terrain rendering
     pub z_scale: f32,
@@ -37,688 +99,324 @@ pub struct ViewerTerrainData {
     pub water_color: [f32; 3],
 }
 
+fn uses_registered_grid(info: &crate::gis::types::RasterInfo) -> bool {
+    // A transform-less DEM uses the same sample lattice as its georeferenced
+    // twin on a local unit grid. Affine-only Cartesian Area scenes were
+    // authored with the legacy mesh footprint.
+    info.transform.is_none()
+        || info.is_georeferenced
+        || info.registration == crate::gis::types::PixelRegistration::Point
+}
+
+impl ViewerTerrainData {
+    pub(super) fn uses_registered_grid(&self) -> bool {
+        uses_registered_grid(&self.raster_info)
+    }
+
+    pub fn terrain_width(&self) -> f32 {
+        self.dimensions.0 as f32
+    }
+
+    pub fn height_range(&self) -> f32 {
+        self.domain.1 - self.domain.0
+    }
+
+    pub fn default_camera_target(&self) -> DVec3 {
+        DVec3::new(
+            self.world_origin_xz.x + self.world_span_xz.x * 0.5,
+            f64::from(self.height_range() * self.z_scale * 0.5),
+            self.world_origin_xz.y + self.world_span_xz.y * 0.5,
+        )
+    }
+
+    pub fn camera_target(&self) -> DVec3 {
+        self.cam_target
+    }
+
+    pub fn camera_eye(&self) -> DVec3 {
+        Self::camera_eye_for(
+            self.cam_target,
+            self.cam_phi_deg,
+            self.cam_theta_deg,
+            self.cam_radius,
+        )
+    }
+
+    /// Near and far clip planes for the terrain camera.
+    ///
+    /// The near plane is pushed out to half the eye's distance from the
+    /// terrain's bounding box. A fixed near of at most 1.0 left a long lens far
+    /// away (12 deg at ~40,000 units) with depth steps of tens of units at the
+    /// terrain, so the front and back faces of steep walls z-fought into speckle.
+    pub fn clip_planes(&self) -> (f32, f32) {
+        let floor = (self.cam_radius * 0.001).clamp(0.001, 1.0);
+        let far = (self.cam_radius * 10.0).max(10.0);
+        // Generous vertical bounds: overlays and scatter can sit above the
+        // heightfield, water below it.
+        let span = self.world_span_xz.x.max(self.world_span_xz.y);
+        let top = f64::from(self.height_range() * self.z_scale) * 1.5 + 0.05 * span;
+        let lo = DVec3::new(self.world_origin_xz.x, -0.05 * span, self.world_origin_xz.y);
+        let hi = DVec3::new(
+            self.world_origin_xz.x + self.world_span_xz.x,
+            top,
+            self.world_origin_xz.y + self.world_span_xz.y,
+        );
+        let eye = self.camera_eye();
+        let gap = (lo - eye).max(eye - hi).max(DVec3::ZERO).length();
+        let near = floor.max((0.5 * gap) as f32);
+        (near, far.max(near * 2.0))
+    }
+
+    pub fn camera_eye_for(target: DVec3, phi_deg: f32, theta_deg: f32, radius: f32) -> DVec3 {
+        let phi = phi_deg.to_radians();
+        let theta = theta_deg.to_radians();
+        target
+            + DVec3::new(
+                f64::from(radius * theta.sin() * phi.cos()),
+                f64::from(radius * theta.cos()),
+                f64::from(radius * theta.sin() * phi.sin()),
+            )
+    }
+
+    pub fn validate_camera_state(
+        &self,
+        anchor: &crate::camera::Anchor,
+        phi_deg: f32,
+        theta_deg: f32,
+        radius: f32,
+        fov_deg: f32,
+        target: DVec3,
+    ) -> Result<(), crate::viewer::camera_controller::CameraFrameError> {
+        if ![phi_deg, theta_deg, radius, fov_deg]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return Err(
+                crate::viewer::camera_controller::CameraFrameError::NonFinite {
+                    role: crate::viewer::camera_controller::CoordRole::Target,
+                },
+            );
+        }
+        crate::viewer::camera_controller::validate_camera_pose(
+            anchor,
+            DVec3::new(target.x, 0.0, target.z),
+            Self::camera_eye_for(target, phi_deg, theta_deg, radius),
+            target,
+        )?;
+        Ok(())
+    }
+
+    pub fn camera_up(&self) -> Vec3 {
+        let eye = self.camera_eye();
+        let target = self.camera_target();
+        let view_dir = (target - eye).normalize_or_zero();
+        if view_dir.dot(DVec3::Y).abs() > 0.999 {
+            -Vec3::Z
+        } else {
+            Vec3::Y
+        }
+    }
+
+    /// Set camera state from animation keyframe values.
+    pub fn set_camera_state(
+        &mut self,
+        phi_deg: f32,
+        theta_deg: f32,
+        radius: f32,
+        fov_deg: f32,
+        target: Option<[f64; 3]>,
+    ) {
+        self.cam_phi_deg = phi_deg;
+        self.cam_theta_deg = theta_deg;
+        self.cam_radius = radius;
+        self.cam_fov_deg = fov_deg;
+        if let Some(target) = target {
+            self.cam_target = DVec3::from_array(target);
+        }
+    }
+}
+
+impl ViewerTerrainScene {
+    /// Refresh anchor-derived CPU caches. Terrain vertices remain local; the
+    /// current anchor is consumed when per-frame uniforms are prepared.
+    pub(crate) fn refresh_anchor_caches(&mut self, _anchor: &crate::camera::Anchor) {
+        self.repack_vector_overlays(_anchor);
+    }
+
+    /// Reset terrain temporal state without replacing GPU resources.
+    pub(crate) fn invalidate_temporal_history(&mut self) {
+        if let Some(taa) = self.taa_renderer.as_mut() {
+            taa.reset_history();
+        }
+        self.taa_jitter = if self.taa_jitter.enabled {
+            crate::core::jitter::JitterState::enabled()
+        } else {
+            crate::core::jitter::JitterState::new()
+        };
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn attach_test_taa(&mut self, taa: crate::core::taa::TaaRenderer) {
+        assert!(taa.is_enabled());
+        assert!(taa.history_valid());
+        self.taa_renderer = Some(taa);
+        self.taa_jitter = crate::core::jitter::JitterState::enabled();
+    }
+
+    pub(crate) fn is_taa_enabled(&self) -> bool {
+        self.taa_renderer
+            .as_ref()
+            .is_some_and(crate::core::taa::TaaRenderer::is_enabled)
+    }
+
+    pub(crate) fn taa_history_valid(&self) -> bool {
+        self.taa_renderer
+            .as_ref()
+            .is_some_and(crate::core::taa::TaaRenderer::history_valid)
+    }
+
+    pub(crate) fn taa_history_allocation_ids(&self) -> [u64; 2] {
+        self.taa_renderer.as_ref().map_or(
+            [0, 0],
+            crate::core::taa::TaaRenderer::history_allocation_ids,
+        )
+    }
+
+    pub(crate) fn screen_depth_view(&self) -> Option<&wgpu::TextureView> {
+        self.depth_view.as_ref()
+    }
+
+    pub(crate) fn snapshot_depth_view(&self) -> Option<wgpu::TextureView> {
+        self.snapshot_depth_texture
+            .as_ref()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
+    }
+}
+
 /// Simple terrain scene for interactive viewer
 pub struct ViewerTerrainScene {
     pub(super) device: Arc<wgpu::Device>,
     pub(super) queue: Arc<wgpu::Queue>,
+    pub(super) adapter: Arc<wgpu::Adapter>,
     pub(super) pipeline: wgpu::RenderPipeline,
     pub(super) bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) depth_texture: Option<wgpu::Texture>,
+    pub(super) depth_texture: Option<TrackedTexture>,
     pub(super) depth_view: Option<wgpu::TextureView>,
     pub(super) depth_size: (u32, u32),
+    /// Depth from the latest single-sample offscreen render, retained so the
+    /// viewer can fill only uncovered pixels with the computed sky.
+    pub(super) snapshot_depth_texture: Option<TrackedTexture>,
+    pub(super) snapshot_class_texture: Option<TrackedTexture>,
     pub terrain: Option<ViewerTerrainData>,
     /// PBR+POM rendering configuration (opt-in, default off)
     pub pbr_config: super::pbr_renderer::ViewerTerrainPbrConfig,
+    /// Canonical NEPHELE attachment; legacy viewer fog is bypassed while set.
+    pub(super) canonical_media: Option<crate::media::Medium>,
+    pub(super) canonical_media_version: u64,
+    pub(super) canonical_media_options: crate::terrain::realtime_media::ViewerMediaOptions,
+    pub(super) canonical_media_pass: Option<crate::terrain::realtime_media::ViewerMediaPass>,
+    pub(super) canonical_media_diagnostics:
+        Option<crate::terrain::realtime_media::MediaExecutionDiagnostics>,
+    pub(super) canonical_media_render_error: Option<String>,
+    pub(super) media_light_transmittance_fallback: Option<TrackedTexture>,
+    pub(super) media_light_transmittance_fallback_view: Option<wgpu::TextureView>,
     /// PBR pipeline (created lazily when PBR mode enabled)
     pub pbr_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) class_id_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub(super) pbr_bind_group_layout: Option<wgpu::BindGroupLayout>,
-    pub(super) pbr_uniform_buffer: Option<wgpu::Buffer>,
+    pub(super) pbr_uniform_buffer: Option<TrackedBuffer>,
     pub(super) pbr_bind_group: Option<wgpu::BindGroup>,
+    pub(super) terrain_ibl_renderer: Option<crate::core::ibl::IBLRenderer>,
+    pub(super) terrain_ibl_hdr_path: Option<std::path::PathBuf>,
+    pub(super) terrain_ibl_specular_view: Option<wgpu::TextureView>,
+    pub(super) terrain_ibl_irradiance_view: Option<wgpu::TextureView>,
+    pub(super) terrain_ibl_brdf_view: Option<wgpu::TextureView>,
+    pub(super) terrain_ibl_sampler: Option<wgpu::Sampler>,
+    pub(super) terrain_ibl_specular_mip_count: u32,
+    pub(super) terrain_ibl_fallback_cube: Option<TrackedTexture>,
+    pub(super) terrain_ibl_fallback_cube_view: Option<wgpu::TextureView>,
+    pub(super) terrain_ibl_fallback_brdf: Option<TrackedTexture>,
+    pub(super) terrain_ibl_fallback_brdf_view: Option<wgpu::TextureView>,
     // Heightfield compute pipelines for AO and sun visibility
     pub(super) height_ao_pipeline: Option<wgpu::ComputePipeline>,
     pub(super) height_ao_bind_group_layout: Option<wgpu::BindGroupLayout>,
-    pub(super) height_ao_texture: Option<wgpu::Texture>,
+    pub(super) height_ao_texture: Option<TrackedTexture>,
     pub(super) height_ao_view: Option<wgpu::TextureView>,
-    pub(super) height_ao_uniform_buffer: Option<wgpu::Buffer>,
+    pub(super) height_ao_uniform_buffer: Option<TrackedBuffer>,
     pub(super) sun_vis_pipeline: Option<wgpu::ComputePipeline>,
     pub(super) sun_vis_bind_group_layout: Option<wgpu::BindGroupLayout>,
-    pub(super) sun_vis_texture: Option<wgpu::Texture>,
+    pub(super) sun_vis_texture: Option<TrackedTexture>,
     pub(super) sun_vis_view: Option<wgpu::TextureView>,
-    pub(super) sun_vis_uniform_buffer: Option<wgpu::Buffer>,
+    pub(super) sun_vis_uniform_buffer: Option<TrackedBuffer>,
     pub(super) sampler_nearest: Option<wgpu::Sampler>,
     // Fallback 1x1 white texture for when AO/sun_vis are disabled
-    pub(super) fallback_texture: Option<wgpu::Texture>,
+    pub(super) fallback_texture: Option<TrackedTexture>,
     pub(super) fallback_texture_view: Option<wgpu::TextureView>,
+    // Post-process pass for lens effects (distortion, CA, vignette)
+    pub(super) post_process: Option<super::post_process::PostProcessPass>,
+    // Depth of Field pass
+    pub(super) dof_pass: Option<super::dof::DofPass>,
+    // Motion blur accumulator
+    pub(super) motion_blur_pass: Option<super::motion_blur::MotionBlurAccumulator>,
+    pub(super) motion_blur_depth_pass: Option<super::motion_blur_depth::MotionBlurDepthAccumulator>,
+    // P5: Volumetrics pass
+    pub(super) volumetrics_pass: Option<super::volumetrics::VolumetricsPass>,
+    // M5: Denoise pass
+    pub(super) denoise_pass: Option<DenoisePass>,
+    pub(super) surface_format: wgpu::TextureFormat,
+    // Overlay layer stack for lit draped overlays
+    pub overlay_stack: Option<super::overlay::OverlayStack>,
+    // Option B: Vector overlay geometry stack
+    pub vector_overlay_stack: Option<VectorOverlayStack>,
+    // P0.1/M1: OIT mode for transparent overlay rendering
+    pub oit_enabled: bool,
+    pub oit_mode: String,
+    // P0.1/M1: WBOIT accumulation resources
+    pub(super) wboit_color_texture: Option<TrackedTexture>,
+    pub(super) wboit_color_view: Option<wgpu::TextureView>,
+    pub(super) wboit_reveal_texture: Option<TrackedTexture>,
+    pub(super) wboit_reveal_view: Option<wgpu::TextureView>,
+    pub(super) wboit_compose_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) wboit_compose_bind_group: Option<wgpu::BindGroup>,
+    pub(super) wboit_compose_bind_group_layout: Option<wgpu::BindGroupLayout>,
+    pub(super) wboit_sampler: Option<wgpu::Sampler>,
+    pub(super) wboit_size: (u32, u32),
+    // P6.2: Shadow mapping support
+    pub(super) csm_renderer: Option<crate::shadows::CsmRenderer>,
+    pub(super) moment_pass: Option<crate::shadows::MomentGenerationPass>,
+    pub(super) moment_blur_pass: Option<crate::shadows::ShadowBlurPass>,
+    pub(super) csm_uniform_buffer: Option<TrackedBuffer>,
+
+    // Shadow rendering resources
+    pub(super) shadow_pipeline: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    pub(super) shadow_uniform_buffers: Vec<TrackedBuffer>, // One per cascade
+    pub(super) shadow_bind_groups: Vec<wgpu::BindGroup>,   // One per cascade
+    /// Terrain revision captured by every live shadow bind group.
+    pub(crate) shadow_bind_group_revision: u64,
+
+    // P1.4: TAA support for terrain viewer
+    pub(super) taa_renderer: Option<crate::core::taa::TaaRenderer>,
+    pub(super) taa_jitter: crate::core::jitter::JitterState,
+    pub(super) taa_velocity_texture: Option<TrackedTexture>,
+    pub(super) taa_velocity_view: Option<wgpu::TextureView>,
+    pub(super) taa_velocity_size: (u32, u32),
+    pub(super) terrain_revision_counter: u64,
+    #[cfg(feature = "enable-gpu-instancing")]
+    pub(super) scatter_renderer: crate::render::mesh_instanced::MeshInstancedRenderer,
+    #[cfg(feature = "enable-gpu-instancing")]
+    pub(super) scatter_hlod_instance_buffer: TrackedBuffer,
+    #[cfg(feature = "enable-gpu-instancing")]
+    pub(super) scatter_batches: Vec<crate::terrain::scatter::TerrainScatterBatch>,
+    #[cfg(feature = "enable-gpu-instancing")]
+    pub(super) scatter_last_frame_stats: crate::terrain::scatter::TerrainScatterFrameStats,
+    /// Accumulated wall-clock time (seconds) for scatter wind animation.
+    pub(super) scatter_elapsed_time: f32,
 }
 
-impl ViewerTerrainScene {
-    pub fn new(
-        device: Arc<wgpu::Device>,
-        queue: Arc<wgpu::Queue>,
-        target_format: wgpu::TextureFormat,
-    ) -> Result<Self> {
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain_viewer.bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
-            ],
-        });
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("terrain_viewer.shader"),
-            source: wgpu::ShaderSource::Wgsl(TERRAIN_SHADER.into()),
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain_viewer.pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("terrain_viewer.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_main",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 16,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_main",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        });
-
-        Ok(Self {
-            device,
-            queue,
-            pipeline,
-            bind_group_layout,
-            depth_texture: None,
-            depth_view: None,
-            depth_size: (0, 0),
-            terrain: None,
-            pbr_config: super::pbr_renderer::ViewerTerrainPbrConfig::default(),
-            pbr_pipeline: None,
-            pbr_bind_group_layout: None,
-            pbr_uniform_buffer: None,
-            pbr_bind_group: None,
-            height_ao_pipeline: None,
-            height_ao_bind_group_layout: None,
-            height_ao_texture: None,
-            height_ao_view: None,
-            height_ao_uniform_buffer: None,
-            sun_vis_pipeline: None,
-            sun_vis_bind_group_layout: None,
-            sun_vis_texture: None,
-            sun_vis_view: None,
-            sun_vis_uniform_buffer: None,
-            sampler_nearest: None,
-            fallback_texture: None,
-            fallback_texture_view: None,
-        })
-    }
-
-    /// Initialize PBR pipeline (called lazily when PBR mode is enabled)
-    pub fn init_pbr_pipeline(&mut self, target_format: wgpu::TextureFormat) -> Result<()> {
-        if self.pbr_pipeline.is_some() {
-            return Ok(()); // Already initialized
-        }
-
-        let pbr_bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain_viewer_pbr.bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
-                // Height AO texture (R32Float, non-filterable)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Sun visibility texture (R32Float, non-filterable)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("terrain_viewer_pbr.shader"),
-            source: wgpu::ShaderSource::Wgsl(super::shader_pbr::TERRAIN_PBR_SHADER.into()),
-        });
-
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain_viewer_pbr.pipeline_layout"),
-            bind_group_layouts: &[&pbr_bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let pbr_pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("terrain_viewer_pbr.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_main",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 16,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_main",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        });
-
-        self.pbr_pipeline = Some(pbr_pipeline);
-        self.pbr_bind_group_layout = Some(pbr_bind_group_layout);
-        println!("[terrain] PBR pipeline initialized");
-        Ok(())
-    }
-
-    /// Initialize compute pipelines for heightfield AO and sun visibility
-    pub fn init_heightfield_compute_pipelines(&mut self) -> Result<()> {
-        let terrain = self.terrain.as_ref().ok_or_else(|| anyhow::anyhow!("No terrain loaded"))?;
-        let (width, height) = terrain.dimensions;
-        
-        // Create non-filtering sampler for R32Float textures (R32Float doesn't support filtering on Metal)
-        if self.sampler_nearest.is_none() {
-            self.sampler_nearest = Some(self.device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("terrain_viewer.sampler_nearest"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Nearest,
-                min_filter: wgpu::FilterMode::Nearest,
-                ..Default::default()
-            }));
-        }
-
-        // Initialize height AO compute pipeline if enabled and not already initialized
-        if self.pbr_config.height_ao.enabled && self.height_ao_pipeline.is_none() {
-            let ao_width = (width as f32 * self.pbr_config.height_ao.resolution_scale) as u32;
-            let ao_height = (height as f32 * self.pbr_config.height_ao.resolution_scale) as u32;
-            
-            // Create AO texture
-            let ao_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("terrain_viewer.height_ao_texture"),
-                size: wgpu::Extent3d { width: ao_width, height: ao_height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            self.height_ao_view = Some(ao_texture.create_view(&wgpu::TextureViewDescriptor::default()));
-            self.height_ao_texture = Some(ao_texture);
-            
-            // Create uniform buffer
-            self.height_ao_uniform_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("terrain_viewer.height_ao_uniforms"),
-                size: 64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            
-            // Create bind group layout
-            let ao_bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("terrain_viewer.height_ao_bind_group_layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                    wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
-                    wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering), count: None },
-                    wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::R32Float, view_dimension: wgpu::TextureViewDimension::D2 }, count: None },
-                ],
-            });
-            
-            let ao_shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("terrain_viewer.height_ao_shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/heightfield_ao.wgsl").into()),
-            });
-            
-            let ao_pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("terrain_viewer.height_ao_pipeline_layout"),
-                bind_group_layouts: &[&ao_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-            
-            self.height_ao_pipeline = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("terrain_viewer.height_ao_pipeline"),
-                layout: Some(&ao_pipeline_layout),
-                module: &ao_shader,
-                entry_point: "main",
-            }));
-            self.height_ao_bind_group_layout = Some(ao_bind_group_layout);
-            println!("[terrain] Height AO compute pipeline initialized ({}x{})", ao_width, ao_height);
-        }
-        
-        // Initialize sun visibility compute pipeline if enabled and not already initialized
-        if self.pbr_config.sun_visibility.enabled && self.sun_vis_pipeline.is_none() {
-            let sv_width = (width as f32 * self.pbr_config.sun_visibility.resolution_scale) as u32;
-            let sv_height = (height as f32 * self.pbr_config.sun_visibility.resolution_scale) as u32;
-            
-            // Create sun vis texture
-            let sv_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("terrain_viewer.sun_vis_texture"),
-                size: wgpu::Extent3d { width: sv_width, height: sv_height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            self.sun_vis_view = Some(sv_texture.create_view(&wgpu::TextureViewDescriptor::default()));
-            self.sun_vis_texture = Some(sv_texture);
-            
-            // Create uniform buffer
-            self.sun_vis_uniform_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("terrain_viewer.sun_vis_uniforms"),
-                size: 64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            
-            // Create bind group layout
-            let sv_bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("terrain_viewer.sun_vis_bind_group_layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                    wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
-                    wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering), count: None },
-                    wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::R32Float, view_dimension: wgpu::TextureViewDimension::D2 }, count: None },
-                ],
-            });
-            
-            let sv_shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("terrain_viewer.sun_vis_shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/heightfield_sun_vis.wgsl").into()),
-            });
-            
-            let sv_pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("terrain_viewer.sun_vis_pipeline_layout"),
-                bind_group_layouts: &[&sv_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-            
-            self.sun_vis_pipeline = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("terrain_viewer.sun_vis_pipeline"),
-                layout: Some(&sv_pipeline_layout),
-                module: &sv_shader,
-                entry_point: "main",
-            }));
-            self.sun_vis_bind_group_layout = Some(sv_bind_group_layout);
-            println!("[terrain] Sun visibility compute pipeline initialized ({}x{})", sv_width, sv_height);
-        }
-        
-        Ok(())
-    }
-
-    pub fn load_terrain(&mut self, path: &str) -> Result<()> {
-        use std::fs::File;
-
-        let file = File::open(path)?;
-        let mut decoder = tiff::decoder::Decoder::new(file)?;
-        let (width, height) = decoder.dimensions()?;
-        let image = decoder.read_image()?;
-
-        let heightmap: Vec<f32> = match image {
-            tiff::decoder::DecodingResult::F32(data) => data,
-            tiff::decoder::DecodingResult::F64(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::I16(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::U16(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::I32(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::U32(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::U8(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::I8(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::U64(data) => data.iter().map(|&v| v as f32).collect(),
-            tiff::decoder::DecodingResult::I64(data) => data.iter().map(|&v| v as f32).collect(),
-        };
-
-        // Filter out nodata values (common nodata: -9999, -32768, etc.)
-        let (min_h, max_h) = heightmap
-            .iter()
-            .filter(|h| h.is_finite() && **h > -1000.0 && **h < 10000.0)
-            .fold((f32::MAX, f32::MIN), |(min, max), &h| {
-                (min.min(h), max.max(h))
-            });
-        
-        // Debug: print height range to diagnose flat terrain issue
-        let h_range = max_h - min_h;
-        println!("[terrain] Height range: {:.1} to {:.1} (range: {:.1})", min_h, max_h, h_range);
-
-        let heightmap_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("terrain_viewer.heightmap"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        self.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &heightmap_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&heightmap),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let heightmap_view = heightmap_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let grid_res = 1024u32.min(width.min(height));
-        let (vertices, indices) = create_grid_mesh(grid_res);
-
-        let vertex_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("terrain_viewer.vertex_buffer"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
-        let index_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("terrain_viewer.index_buffer"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-
-        let terrain_span = width.max(height) as f32;
-        let cam_radius = terrain_span * 1.5;
-
-        let uniforms = TerrainUniforms {
-            view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
-            sun_dir: [0.5, 0.8, 0.3, 0.0],
-            terrain_params: [min_h, max_h - min_h, terrain_span, 1.0],
-            lighting: [1.0, 0.3, 0.5, -999999.0],
-            background: [0.5, 0.7, 0.9, 0.0],
-            water_color: [0.2, 0.4, 0.6, 0.0],
-        };
-
-        let uniform_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("terrain_viewer.uniform_buffer"),
-                contents: bytemuck::cast_slice(&[uniforms]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain_viewer.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain_viewer.bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&heightmap_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-
-        self.terrain = Some(ViewerTerrainData {
-            heightmap,
-            dimensions: (width, height),
-            domain: (min_h, max_h),
-            heightmap_texture,
-            heightmap_view,
-            vertex_buffer,
-            index_buffer,
-            index_count: indices.len() as u32,
-            uniform_buffer,
-            bind_group,
-            cam_radius,
-            cam_phi_deg: 135.0,
-            cam_theta_deg: 45.0,
-            cam_fov_deg: 55.0,
-            sun_azimuth_deg: 135.0,
-            sun_elevation_deg: 35.0,
-            sun_intensity: 1.0,
-            ambient: 0.3,
-            z_scale: 1.0,
-            shadow_intensity: 0.5,
-            background_color: [0.5, 0.7, 0.9],
-            water_level: -999999.0,
-            water_color: [0.2, 0.4, 0.6],
-        });
-
-        println!(
-            "[terrain] Loaded {}x{} DEM, domain: {:.1}..{:.1}",
-            width, height, min_h, max_h
-        );
-        Ok(())
-    }
-
-    pub fn has_terrain(&self) -> bool {
-        self.terrain.is_some()
-    }
-
-    pub fn set_camera(&mut self, phi: f32, theta: f32, radius: f32, fov: f32) {
-        if let Some(ref mut t) = self.terrain {
-            t.cam_phi_deg = phi;
-            t.cam_theta_deg = theta;
-            t.cam_radius = radius;
-            t.cam_fov_deg = fov;
-        }
-    }
-
-    pub fn set_sun(&mut self, azimuth: f32, elevation: f32, intensity: f32) {
-        if let Some(ref mut t) = self.terrain {
-            t.sun_azimuth_deg = azimuth;
-            t.sun_elevation_deg = elevation;
-            t.sun_intensity = intensity;
-        }
-    }
-
-    pub fn get_params(&self) -> Option<String> {
-        self.terrain.as_ref().map(|t| format!(
-            "phi={:.1} theta={:.1} radius={:.0} fov={:.1} | sun_az={:.1} sun_el={:.1} intensity={:.2} ambient={:.2} | zscale={:.2} shadow={:.2}",
-            t.cam_phi_deg, t.cam_theta_deg, t.cam_radius, t.cam_fov_deg,
-            t.sun_azimuth_deg, t.sun_elevation_deg, t.sun_intensity, t.ambient,
-            t.z_scale, t.shadow_intensity
-        ))
-    }
-
-    pub fn handle_mouse_drag(&mut self, dx: f32, dy: f32) {
-        if let Some(ref mut t) = self.terrain {
-            t.cam_phi_deg += dx * 0.3;
-            t.cam_theta_deg = (t.cam_theta_deg - dy * 0.3).clamp(5.0, 85.0);
-        }
-    }
-
-    pub fn handle_scroll(&mut self, delta: f32) {
-        if let Some(ref mut t) = self.terrain {
-            let factor = (-delta * 0.05).exp();
-            t.cam_radius = (t.cam_radius * factor).clamp(100.0, 50000.0);
-        }
-    }
-
-    pub fn handle_keys(&mut self, forward: f32, right: f32, up: f32) {
-        if let Some(ref mut t) = self.terrain {
-            t.cam_phi_deg += right * 2.0;
-            t.cam_theta_deg = (t.cam_theta_deg - forward * 2.0).clamp(5.0, 85.0);
-            t.cam_radius = (t.cam_radius * (1.0 - up * 0.02)).clamp(100.0, 50000.0);
-        }
-    }
-
-    // ensure_depth and render moved to terrain/render.rs
-}
-
-fn create_grid_mesh(resolution: u32) -> (Vec<f32>, Vec<u32>) {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let inv = 1.0 / (resolution - 1) as f32;
-
-    for y in 0..resolution {
-        for x in 0..resolution {
-            let u = x as f32 * inv;
-            let v = y as f32 * inv;
-            vertices.extend_from_slice(&[u, v, u, v]);
-        }
-    }
-
-    for y in 0..(resolution - 1) {
-        for x in 0..(resolution - 1) {
-            let i = y * resolution + x;
-            indices.extend_from_slice(&[
-                i,
-                i + resolution,
-                i + 1,
-                i + 1,
-                i + resolution,
-                i + resolution + 1,
-            ]);
-        }
-    }
-
-    (vertices, indices)
-}
+mod core;
+mod overlays;
+mod pbr_compute;
+mod pipeline_init;
+#[cfg(feature = "enable-gpu-instancing")]
+pub(in crate::viewer::terrain) mod scatter;
+mod terrain_load;

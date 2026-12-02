@@ -4,23 +4,27 @@
 // - Handles input events (mouse, keyboard)
 // - Renders frames at 60 FPS
 // - Orbit and FPS camera modes
-#![allow(dead_code)]
-
 pub mod camera_controller;
 mod cmd;
 mod event_loop;
 pub mod hud;
 pub mod image_analysis;
-mod init;
+pub(crate) mod init;
 mod input;
 pub mod ipc;
 mod p5;
+pub mod pointcloud;
 mod render;
+mod render_targets;
+mod scene_review;
+mod sky_lighting;
 mod state;
+mod temporal_history;
 mod terrain;
-mod util;
+#[cfg(test)]
+pub(crate) use terrain::TERRAIN_PBR_SHADER;
+pub(crate) use terrain::TERRAIN_SHADER;
 mod viewer_analysis;
-mod viewer_cmd_parse;
 pub mod viewer_config;
 mod viewer_constants;
 pub mod viewer_enums;
@@ -28,32 +32,31 @@ mod viewer_image_utils;
 mod viewer_render_helpers;
 mod viewer_ssr_scene;
 pub mod viewer_struct;
-mod viewer_types;
+pub(crate) mod viewer_types;
 
 // Re-export public items
-pub use viewer_config::{set_initial_commands, ViewerConfig};
+pub use ipc::IpcServerConfig;
 #[cfg(feature = "extension-module")]
 pub use viewer_config::set_initial_terrain_config;
-pub use ipc::IpcServerConfig;
+pub use viewer_config::{set_initial_commands, ViewerConfig};
 
 use viewer_config::INITIAL_CMDS;
-use viewer_constants::VIEWER_SNAPSHOT_MAX_MEGAPIXELS;
 #[cfg(feature = "extension-module")]
 use viewer_config::INITIAL_TERRAIN_CONFIG;
+use viewer_constants::VIEWER_SNAPSHOT_MAX_MEGAPIXELS;
 use viewer_types::{
-    FogCameraUniforms, FogUpsampleParamsStd140, SkyUniforms, VolumetricUniformsStd140,
+    FogCameraUniforms, FogUpsampleParamsStd140, SkyUniforms, ViewerShadowUniforms,
+    VolumetricUniformsStd140,
 };
 
-use hud::{
-    push_number as hud_push_number,
-    push_text_3x5 as hud_push_text_3x5,
-};
+// HUD push functions available for future use
 use crate::core::shadows::CameraFrustum;
+#[allow(unused_imports)]
+use hud::{push_number, push_text_3x5};
 #[cfg(feature = "extension-module")]
 use std::sync::Arc;
 
 // Constants moved to viewer_constants.rs
-
 
 // build_ssr_albedo_texture moved to viewer_ssr_scene.rs
 
@@ -71,6 +74,62 @@ impl Viewer {
     pub fn set_fog_shadow_matrix(&mut self, mat: [[f32; 4]; 4]) {
         self.queue
             .write_buffer(&self.fog_shadow_matrix, 0, bytemuck::bytes_of(&mat));
+    }
+
+    /// P1.3: Enable or disable Temporal Anti-Aliasing
+    pub fn set_taa_enabled(&mut self, enabled: bool) {
+        // P1.4: If terrain viewer is active, delegate TAA to terrain viewer
+        let terrain_active = self
+            .terrain_viewer
+            .as_ref()
+            .map(|tv| tv.has_terrain())
+            .unwrap_or(false);
+        if terrain_active {
+            if let Some(ref mut tv) = self.terrain_viewer {
+                tv.set_taa_enabled(enabled);
+            }
+            // Don't enable main viewer's jitter when terrain is active
+            return;
+        }
+
+        // Initialize TAA renderer if not already done
+        if enabled && self.taa_renderer.is_none() {
+            match crate::core::taa::TaaRenderer::new(
+                &self.device,
+                self.config.width,
+                self.config.height,
+            ) {
+                Ok(renderer) => {
+                    self.taa_renderer = Some(renderer);
+                }
+                Err(e) => {
+                    eprintln!("[taa] Failed to create TAA renderer: {}", e);
+                    return;
+                }
+            }
+        }
+
+        // Enable/disable TAA and jitter together
+        if let Some(ref mut taa) = self.taa_renderer {
+            taa.set_enabled(enabled);
+        }
+
+        // P1.2: Enable jitter when TAA is enabled (only for main viewer, not terrain)
+        self.taa_jitter.enabled = enabled;
+        if enabled {
+            // Use enabled() to get proper initial offset
+            self.taa_jitter = crate::core::jitter::JitterState::enabled();
+        } else {
+            self.taa_jitter = crate::core::jitter::JitterState::new();
+        }
+    }
+
+    /// P1.3: Check if TAA is enabled
+    pub fn is_taa_enabled(&self) -> bool {
+        self.taa_renderer
+            .as_ref()
+            .map(|t| t.is_enabled())
+            .unwrap_or(false)
     }
 }
 
@@ -117,22 +176,30 @@ impl Viewer {
             self.device
                 .create_sampler(&wgpu::SamplerDescriptor::default())
         });
-        let tex = self.albedo_texture.get_or_insert_with(|| {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("viewer.geom.albedo.empty"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
+        if self.albedo_texture.is_none() {
+            let t = crate::core::resource_tracker::tracked_create_texture(
+                &self.device,
+                &wgpu::TextureDescriptor {
+                    label: Some("viewer.geom.albedo.empty"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        });
+            )?;
+            self.albedo_texture = Some(t);
+        }
+        let tex = match self.albedo_texture.as_ref() {
+            Some(t) => t,
+            None => return Ok(()),
+        };
         let view = self
             .albedo_view
             .get_or_insert_with(|| tex.create_view(&wgpu::TextureViewDescriptor::default()));
@@ -160,7 +227,6 @@ impl Viewer {
         Ok(())
     }
 }
-
 
 // SSR scene helpers, GI methods, and reexecute_gi moved to p5/ssr_scene_impl.rs and other modules
 

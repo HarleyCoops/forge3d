@@ -45,6 +45,8 @@ pub struct ResourceDesc {
     pub usage: Option<TextureUsages>,
     /// Whether this resource can be aliased with others
     pub can_alias: bool,
+    /// Whether the graph owns the resource for only this execution.
+    pub is_transient: bool,
 }
 
 /// Resource state information
@@ -86,11 +88,30 @@ pub struct PassDesc {
     pub writes: Vec<ResourceHandle>,
     /// Whether this pass can run in parallel with others
     pub can_parallelize: bool,
+    /// Canonical complete pipeline descriptor bytes. Transfer passes use an
+    /// explicit descriptor naming the copy/readback operation.
+    pub pipeline_descriptor_bytes: Vec<u8>,
+    /// Exact bytes uploaded for this pass after deterministic padding.
+    pub uniform_bytes: Vec<u8>,
+    /// Why this pass must conservatively execute instead of using ANAMNESIS.
+    /// `None` means the declaration is eligible once its bottom-up key exists.
+    pub cache_disabled_reason: Option<String>,
+    /// A cache-disabled pass whose output is never served from the store.
+    /// With a store, it executes only when a later executing pass reads its
+    /// output; when every consumer is restored it is elided, because the
+    /// restored consumer keys commit to its key. Without a store it executes
+    /// in graph order like any other pass.
+    pub materialize_on_demand: bool,
+    /// Optional ANAMNESIS identity computed from the pass's complete declared
+    /// input space. `None` means the pass is deliberately not cacheable.
+    pub pass_key: Option<crate::core::anamnesis::PassKey>,
 }
 
 /// Pass information with computed dependencies
 #[derive(Debug, Clone)]
 pub struct PassInfo {
+    /// Stable handle assigned when the pass was declared.
+    pub handle: PassHandle,
     /// Pass description
     pub desc: PassDesc,
     /// Passes that must complete before this one
@@ -132,7 +153,7 @@ pub struct ResourceBarrier {
 }
 
 /// Framegraph execution metrics
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FrameGraphMetrics {
     /// Number of passes in the graph
     pub pass_count: usize,

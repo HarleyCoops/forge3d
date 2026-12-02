@@ -128,7 +128,7 @@ impl GraphRenderer {
         // Upload edges via line renderer
         if !packed_graph.edge_instances.is_empty() {
             self.edge_renderer
-                .upload_lines(device, &packed_graph.edge_instances)?;
+                .upload_lines(device, queue, &packed_graph.edge_instances)?;
         }
 
         Ok(())
@@ -280,8 +280,14 @@ pub fn layout_force_directed(
         for i in 0..node_count {
             for j in (i + 1)..node_count {
                 let diff = nodes[i] - nodes[j];
-                let dist = diff.length().max(0.1);
-                let force = diff.normalize_or_zero() * (1.0 / (dist * dist));
+                let dist = diff.length();
+                let (direction, safe_dist) = if dist < 1e-6 {
+                    let angle = ((i * 31 + j * 17) as f32) * 0.618_034;
+                    (Vec2::new(angle.cos(), angle.sin()), 0.1)
+                } else {
+                    (diff / dist, dist.max(0.1))
+                };
+                let force = direction * (1.0 / (safe_dist * safe_dist));
 
                 forces[i] += force;
                 forces[j] -= force;
@@ -344,7 +350,9 @@ mod tests {
 
     #[test]
     fn test_pack_simple_graph() {
-        let device = crate::core::gpu::create_device_for_test();
+        let Some(device) = crate::core::gpu::create_device_for_test() else {
+            return;
+        };
         let renderer = GraphRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
 
         let graph = GraphDef {
@@ -384,7 +392,9 @@ mod tests {
 
     #[test]
     fn test_skip_invalid_edges() {
-        let device = crate::core::gpu::create_device_for_test();
+        let Some(device) = crate::core::gpu::create_device_for_test() else {
+            return;
+        };
         let renderer = GraphRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
 
         let graph = GraphDef {
@@ -405,7 +415,9 @@ mod tests {
 
     #[test]
     fn test_reject_invalid_edge_indices() {
-        let device = crate::core::gpu::create_device_for_test();
+        let Some(device) = crate::core::gpu::create_device_for_test() else {
+            return;
+        };
         let renderer = GraphRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
 
         let invalid_graph = GraphDef {

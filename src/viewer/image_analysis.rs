@@ -2,8 +2,6 @@
 //!
 //! Provides functions for computing image quality metrics like SSIM, Delta-E,
 //! and luminance analysis on RGBA16F textures.
-#![allow(dead_code)]
-
 use crate::p5::ssr::SsrScenePreset;
 use crate::renderer::readback::read_texture_tight;
 use half::f16;
@@ -229,9 +227,8 @@ pub fn compute_ssim(a: &[f32], b: &[f32]) -> f32 {
         cov /= n - 1.0;
     }
 
-    const L: f32 = 1.0;
-    const C1: f32 = 0.0001; // (0.01 * L)^2 with L=1
-    const C2: f32 = 0.0009; // (0.03 * L)^2 with L=1
+    const C1: f32 = 0.0001;
+    const C2: f32 = 0.0009;
 
     let numerator = (2.0 * mean_a * mean_b + C1) * (2.0 * cov + C2);
     let denominator = (mean_a.powi(2) + mean_b.powi(2) + C1) * (var_a + var_b + C2);

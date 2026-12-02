@@ -2,15 +2,18 @@
 // P5 GBuffer dump and capture helpers
 // Extracted from mod.rs as part of the viewer refactoring
 
-use std::path::Path;
 use anyhow::{bail, Context};
 use glam::{Mat4, Vec3};
+use std::path::Path;
 
+use crate::cli::args::GiVizMode;
+use crate::core::resource_tracker::{
+    tracked_create_buffer, tracked_create_buffer_init, tracked_create_texture,
+};
+use crate::viewer::viewer_enums::VizMode;
 use crate::viewer::viewer_render_helpers::render_view_to_rgba8_ex;
 use crate::viewer::viewer_types::{P51CornellSceneState, SceneMesh};
-use crate::viewer::viewer_enums::VizMode;
 use crate::viewer::Viewer;
-use crate::cli::args::GiVizMode;
 
 impl Viewer {
     /// P5: Dump GBuffer artifacts and meta under reports/p5/
@@ -24,7 +27,7 @@ impl Viewer {
             None => bail!("GI manager not available"),
         };
         let (w, h) = gi.gbuffer().dimensions();
-        
+
         // Normals: RGBA16F -> RGBA8 (map [-1,1] to [0,1])
         let norm_tex = &gi.gbuffer().normal_texture;
         let norm_bytes = crate::renderer::readback::read_texture_tight(
@@ -102,12 +105,15 @@ impl Viewer {
             let pad_align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let padded_bpr = ((tight_bpr + pad_align - 1) / pad_align) * pad_align;
             let buf_size = (padded_bpr * mh) as wgpu::BufferAddress;
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("p5.hzb.staging"),
-                size: buf_size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+            let staging = tracked_create_buffer(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("p5.hzb.staging"),
+                    size: buf_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                },
+            )?;
             let mut enc = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -135,7 +141,7 @@ impl Viewer {
                 },
             );
             self.queue.submit(std::iter::once(enc.finish()));
-            self.device.poll(wgpu::Maintain::Wait);
+            crate::core::gpu::wait_for_device_idle(&self.device);
             let slice = staging.slice(..);
             let (tx, rx) = futures_intrusive::channel::shared::oneshot_channel();
             slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -244,27 +250,25 @@ impl Viewer {
             } else {
                 &self.fog_zero_view
             };
-            render_view_to_rgba8_ex(
-                &self.device,
-                &self.queue,
+            render_view_to_rgba8_ex(crate::viewer::viewer_render_helpers::RenderViewArgs {
+                device: &self.device,
+                queue: &self.queue,
                 comp_pl,
                 comp_bgl,
-                &self.sky_output_view,
-                &gi.gbuffer().depth_view,
+                sky_view: &self.sky_output_view,
+                depth_view: &gi.gbuffer().depth_view,
                 fog_view,
-                self.config.format,
+                surface_format: self.config.format,
                 width,
                 height,
                 far,
-                &self.gi_output_hdr_view,
-                0,
-            )
+                src_view: &self.gi_output_hdr_view,
+                mode: 0,
+            })
         })
     }
 
     pub(crate) fn setup_p51_cornell_scene(&mut self) -> anyhow::Result<P51CornellSceneState> {
-        use wgpu::util::DeviceExt;
-        
         let prev = P51CornellSceneState {
             geom_vb: self.geom_vb.take(),
             geom_ib: self.geom_ib.take(),
@@ -273,7 +277,6 @@ impl Viewer {
             fog_enabled: self.fog_enabled,
             viz_mode: self.viz_mode,
             gi_viz_mode: self.gi_viz_mode,
-            camera_mode: self.camera.mode(),
             camera_eye: self.camera.eye(),
             camera_target: self.camera.target(),
         };
@@ -287,8 +290,8 @@ impl Viewer {
 
         let mut scene = SceneMesh::new();
         scene.extend_with_mesh(&cornell_box.mesh, Mat4::IDENTITY, 0.6, 0.0);
-        let sphere_xform = Mat4::from_translation(Vec3::new(0.0, 0.35, 0.0))
-            * Mat4::from_scale(Vec3::splat(0.35));
+        let sphere_xform =
+            Mat4::from_translation(Vec3::new(0.0, 0.35, 0.0)) * Mat4::from_scale(Vec3::splat(0.35));
         scene.extend_with_mesh(&cornell_sphere.mesh, sphere_xform, 0.3, 0.0);
 
         if scene.vertices.is_empty() || scene.indices.is_empty() {
@@ -296,20 +299,22 @@ impl Viewer {
         }
 
         let vertex_data = bytemuck::cast_slice(&scene.vertices);
-        let vb = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let vb = tracked_create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
                 label: Some("viewer.p51.cornell.vb"),
                 contents: vertex_data,
                 usage: wgpu::BufferUsages::VERTEX,
-            });
-        let ib = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            },
+        )?;
+        let ib = tracked_create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
                 label: Some("viewer.p51.cornell.ib"),
                 contents: bytemuck::cast_slice(&scene.indices),
                 usage: wgpu::BufferUsages::INDEX,
-            });
+            },
+        )?;
         self.geom_vb = Some(vb);
         self.geom_ib = Some(ib);
         self.geom_index_count = scene.indices.len() as u32;
@@ -324,20 +329,23 @@ impl Viewer {
                 px[2] = 200;
                 px[3] = 255;
             }
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("viewer.p51.cornell.albedo"),
-                size: wgpu::Extent3d {
-                    width: tex_size,
-                    height: tex_size,
-                    depth_or_array_layers: 1,
+            let texture = tracked_create_texture(
+                &self.device,
+                &wgpu::TextureDescriptor {
+                    label: Some("viewer.p51.cornell.albedo"),
+                    size: wgpu::Extent3d {
+                        width: tex_size,
+                        height: tex_size,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
+            )?;
             self.queue.write_texture(
                 wgpu::ImageCopyTexture {
                     texture: &texture,
@@ -381,9 +389,11 @@ impl Viewer {
         self.viz_mode = VizMode::Material;
         self.gi_viz_mode = GiVizMode::None;
 
-        let eye = Vec3::new(-1.4, 1.1, -2.4);
-        let target = Vec3::new(0.0, 1.0, 0.0);
-        self.camera.set_look_at(eye, target, Vec3::Y);
+        let eye = glam::DVec3::new(-1.4, 1.1, -2.4);
+        let target = glam::DVec3::new(0.0, 1.0, 0.0);
+        self.camera
+            .set_look_at(&self.camera_anchor, eye, target, Vec3::Y)
+            .expect("P51 Cornell camera pose is renderable");
 
         Ok(prev)
     }
@@ -397,6 +407,12 @@ impl Viewer {
         self.viz_mode = prev.viz_mode;
         self.gi_viz_mode = prev.gi_viz_mode;
         self.camera
-            .set_look_at(prev.camera_eye, prev.camera_target, Vec3::Y);
+            .set_look_at(
+                &self.camera_anchor,
+                prev.camera_eye,
+                prev.camera_target,
+                Vec3::Y,
+            )
+            .expect("restored Cornell camera pose is renderable");
     }
 }

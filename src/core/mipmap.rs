@@ -173,6 +173,9 @@ fn downsample_box_filter(
                             src_data[src_idx + 3],
                         ];
 
+                        if !rgba.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
                         // Apply gamma correction if enabled
                         if config.gamma_aware {
                             // Convert sRGB to linear for RGB channels (leave alpha linear)
@@ -191,7 +194,10 @@ fn downsample_box_filter(
             }
 
             // Average the samples
-            if sample_count > 0 {
+            let child_count = (src_x_end - src_x_start) * (src_y_end - src_y_start);
+            if 2 * sample_count < child_count {
+                rgba_sum = [f32::NAN; 4];
+            } else if sample_count > 0 {
                 let inv_count = 1.0 / sample_count as f32;
                 rgba_sum[0] *= inv_count;
                 rgba_sum[1] *= inv_count;
@@ -245,7 +251,7 @@ pub fn calculate_mip_levels(width: u32, height: u32) -> u32 {
         return 0;
     }
     let max_dim = width.max(height);
-    (max_dim as f32).log2().ceil() as u32
+    u32::BITS - max_dim.leading_zeros()
 }
 
 #[cfg(test)]
@@ -318,9 +324,11 @@ mod tests {
         let linear_avg = 0.5;
         let gamma_aware_result = levels[1].data[0]; // R channel of 1x1 result
 
-        // With gamma correction, the result should be darker than linear average
-        // because we convert to linear space, average, then convert back
-        assert!(gamma_aware_result < linear_avg);
+        // Averaging in linear space then converting back to sRGB produces a
+        // brighter encoded value than a straight 0.5 sRGB average.
+        let expected = linear_to_srgb(0.5);
+        assert!((gamma_aware_result - expected).abs() < 1e-6);
+        assert!(gamma_aware_result > linear_avg);
     }
 
     #[test]

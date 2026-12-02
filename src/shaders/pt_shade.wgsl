@@ -88,22 +88,23 @@ fn bsdf_eval_pdf(
     // Specular PDF (half-vector sampling model approx)
     let pdf_s = (D * n_dot_h) / max(4.0 * v_dot_h, 1e-6);
 
-    // Mixture model PDF with simple weights kd/ks
-    let ks = 1.0 - kd;
-    let pdf_mix = kd * pdf_d + ks * pdf_s;
-    let f = fd + fs;
-    return BrdfEval(f, max(pdf_mix, 1e-8));
+    // PDF of the continuation sampler selected below.
+    let pdf_mix = select(pdf_d, pdf_s, metallic > 0.5);
+    let f = fd * (vec3<f32>(1.0) - F) + fs;
+    return BrdfEval(f, pdf_mix);
+}
+
+fn sampled_brdf_weight(brdf: BrdfEval, cos_theta: f32) -> vec3<f32> {
+    if (brdf.pdf <= 0.0) { return vec3<f32>(0.0); }
+    return brdf.f * (cos_theta / brdf.pdf);
 }
 
 // -----------------------------------------------------------------------------
 // Lighting helpers: environment and area discs (A4/A20)
 // -----------------------------------------------------------------------------
 fn env_color(wi: vec3<f32>) -> vec3<f32> {
-    // Simple gradient environment as placeholder importance target
     let t = 0.5 * (wi.y + 1.0);
-    let sky = vec3<f32>(0.6, 0.75, 1.0);
-    let ground = vec3<f32>(0.2, 0.22, 0.25);
-    return mix(ground, sky, t);
+    return mix(reference_environment.env_ground.rgb, reference_environment.env_sky.rgb, t);
 }
 
 struct AreaSample {
@@ -292,7 +293,7 @@ struct RestirSettings {
     debug_aov_mode: u32,
     qmc_mode: u32,
     adaptive_threshold_u32: u32,
-    _pad: u32,
+    enabled: u32,
 };
 @group(1) @binding(12) var<uniform> restir_settings: RestirSettings;
 @group(1) @binding(13) var<storage, read_write> restir_gbuffer_mat: array<u32>;        // material id per pixel
@@ -302,6 +303,13 @@ struct RestirSettings {
 @group(1) @binding(17) var<storage, read_write> aov_depth_buf: array<vec4<f32>>;  // linear depth in .x
 @group(1) @binding(18) var<storage, read_write> aov_normal_buf: array<vec4<f32>>; // normal in .xyz
 @group(1) @binding(19) var<uniform> medium_params: MediumParams;
+struct ReferenceEnvironment {
+    env_ground: vec4<f32>,
+    env_sky: vec4<f32>,
+    miss_ground: vec4<f32>,
+    miss_sky: vec4<f32>,
+}
+@group(1) @binding(21) var<uniform> reference_environment: ReferenceEnvironment;
 @group(2) @binding(0) var<storage, read_write> hit_queue_header: QueueHeader;
 @group(2) @binding(1) var<storage, read_write> hit_queue: array<Hit>;
 @group(2) @binding(2) var<storage, read_write> scatter_queue_header: QueueHeader;
@@ -432,6 +440,10 @@ fn smith_G_aniso(l: vec3<f32>, v: vec3<f32>, t: vec3<f32>, b: vec3<f32>, n: vec3
     return smith_G1_aniso(l, t, b, n, ax, ay) * smith_G1_aniso(v, t, b, n, ax, ay);
 }
 
+fn guarded_ggx_u1_ratio(u1: f32) -> f32 {
+    return u1 / max(1.0 - u1, 1e-6);
+}
+
 fn sample_ggx_anisotropic(u1: f32, u2: f32, ax: f32, ay: f32) -> vec3<f32> {
     // Heitz-style anisotropic GGX sampling
     let two_pi = 6.283185307179586;
@@ -441,7 +453,7 @@ fn sample_ggx_anisotropic(u1: f32, u2: f32, ax: f32, ay: f32) -> vec3<f32> {
     let cosPhi = cos(phi);
     let sinPhi = sin(phi);
     let denom = (cosPhi * cosPhi) / max(ax * ax, 1e-8) + (sinPhi * sinPhi) / max(ay * ay, 1e-8);
-    let cosTheta = 1.0 / sqrt(1.0 + (u1 / max(1.0 - u1, 1e-6)) * denom);
+    let cosTheta = 1.0 / sqrt(1.0 + guarded_ggx_u1_ratio(u1) * denom);
     let sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
     return vec3<f32>(sinTheta * cosPhi, sinTheta * sinPhi, cosTheta);
 }
@@ -475,8 +487,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             accum_hdr[pix] = accum_hdr[pix] + vec4<f32>(add, 0.0);
         }
 
-        // Prepare RNG from hit state
-        var rng_state = h.rng_hi ^ (h.pixel * 9781u) ^ (uniforms.frame_index * 6271u);
+        // Prepare RNG from hit state.
+        // NOTE: rng_hi already contains `seed_hi ^ (pixel * 9781u) ^
+        // (frame_index * 6271u)` from pt_raygen; re-XORing the same terms here
+        // cancelled them and left every pixel of every frame with the
+        // identical RNG state, so NEE sampling never decorrelated or
+        // converged. Use distinct odd constants to keep per-pixel/per-frame
+        // decorrelation.
+        var rng_state = h.rng_hi ^ (h.pixel * 26699u) ^ (uniforms.frame_index * 30977u);
 
         let n = normalize(h.n);
         let wo = normalize(h.wo); // to camera
@@ -517,17 +535,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ay = max(0.002, scene_spheres[mat_idx].ay);
         let F0 = mix(vec3<f32>(0.04), albedo, saturate(metallic));
 
-        // --- ReSTIR-driven direct lighting (temporal reservoir) ---
+        // --- ReSTIR-driven primary direct lighting (resolved reservoir) ---
+        var restir_light_type = 0u;
         {
             let r = restir_reservoirs[h.pixel];
-            if (r.m > 0u && r.weight > 0.0 && r.target_pdf > 0.0) {
+            if (restir_settings.enabled != 0u && h.depth == 0u && r.m > 0u && r.weight > 0.0 && r.target_pdf > 0.0) {
+                restir_light_type = r.sample.light_type;
                 var wi_r: vec3<f32> = vec3<f32>(0.0);
                 var dist_r: f32 = 1e30;
                 var Li_r: vec3<f32> = vec3<f32>(0.0);
                 if (r.sample.light_type == 1u) {
                     // Directional: direction stored as incoming wi
                     wi_r = normalize(r.sample.direction);
-                    Li_r = vec3<f32>(r.sample.intensity);
+                    let light = directional_lights[r.sample.light_index];
+                    Li_r = light.color * light.intensity;
                 } else if (r.sample.light_type == 2u) {
                     // Area disc: params.x = radius, position is sample pos
                     let dir = r.sample.position - h.p;
@@ -535,7 +556,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (d > 1e-6) {
                         wi_r = dir / d;
                         dist_r = d;
-                        Li_r = vec3<f32>(r.sample.intensity);
+                        let light = area_lights[r.sample.light_index];
+                        Li_r = light.color * light.intensity;
                     }
                 }
                 let cos_surf_r = max(dot(n, wi_r), 0.0);
@@ -572,7 +594,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // --- Start NEE: Environment light sample (mixture sampler, visibility via shadow pass) ---
-        {
+        if (!(ior > 1.01 && metallic <= 0.5)) {
             let u1_l = xorshift32(&rng_state);
             let u2_l = xorshift32(&rng_state);
             let u3_l = xorshift32(&rng_state);
@@ -583,8 +605,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let L_env = env_color(wi_l);
                 let pdf_light = s_env.pdf;
                 let br = bsdf_eval_pdf(wo, wi_l, n, albedo, metallic, roughness, ax, ay);
-                // Balance heuristic
-                let w_mis = pdf_light / max(pdf_light + br.pdf, 1e-8);
+                // Environment NEE owns finite-BSDF escape paths.
+                let w_mis = 1.0;
                 let imp = select(1.0, object_importance[mat_idx], mat_idx < arrayLength(&object_importance));
                 let contrib = h.throughput * br.f * L_env * (cos_surf / max(pdf_light, 1e-8)) * w_mis * imp * mtrans;
                 // Push shadow ray (to env): use large tmax
@@ -620,7 +642,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let L = directional_lights[min(idx, count - 1u)];
                 let wi = normalize(-L.direction);
                 let cos_surf = max(dot(n, wi), 0.0);
-                if (cos_surf > 0.0) {
+                if (cos_surf > 0.0 && restir_light_type != 1u) {
                     let br = bsdf_eval_pdf(wo, wi, n, albedo, metallic, roughness, ax, ay);
                     let Li = L.color * L.intensity;
                     // Selection probability only (delta light)
@@ -663,7 +685,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let u1_l = xorshift32(&rng_state);
                 let u2_l = xorshift32(&rng_state);
                 let s = sample_area_light_disc(h.p, n, light, u1_l, u2_l);
-                if (s.pdf > 0.0 && s.cos_on_light > 0.0) {
+                if (s.pdf > 0.0 && s.cos_on_light > 0.0 && restir_light_type != 2u) {
                     let br = bsdf_eval_pdf(wo, s.wi, n, albedo, metallic, roughness, ax, ay);
                     let cos_surf = max(dot(n, s.wi), 0.0);
                     if (cos_surf > 0.0) {
@@ -748,8 +770,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 );
                 let F = fresnel_schlick(v_dot_h, F0);
                 let spec = (D * G) / max(4.0 * n_dot_l * n_dot_v, 1e-6) * F;
-                pdf = (D * n_dot_h) / max(4.0 * v_dot_h, 1e-6);
-                new_throughput = h.throughput * spec * (n_dot_l / max(pdf, 1e-6));
+                let brdf = bsdf_eval_pdf(wo, wi, n, albedo, metallic, roughness, ax, ay);
+                pdf = brdf.pdf;
+                new_throughput = h.throughput * sampled_brdf_weight(brdf, n_dot_l);
             } else {
                 // Invalid sample
                 continue;
@@ -778,8 +801,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     wi = normalize(reflect(-wo, n));
                 }
             }
-            // Delta lobe: pdf=1, color via albedo as tint
-            pdf = 1.0;
+            // Zero continuous density identifies delta escapes for environment sampling.
+            pdf = 0.0;
             new_throughput = h.throughput * max(albedo, vec3<f32>(0.0));
         } else {
             // Lambertian
@@ -788,9 +811,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let local_dir = sample_cosine_hemisphere(u1, u2);
             wi = normalize(basis * local_dir);
             let cos_theta = max(0.0, dot(n, wi));
-            pdf = cos_theta / PI + 1e-8;
-            let brdf = albedo / PI;
-            new_throughput = h.throughput * brdf * (cos_theta / pdf);
+            let brdf = bsdf_eval_pdf(wo, wi, n, albedo, metallic, roughness, ax, ay);
+            pdf = brdf.pdf;
+            new_throughput = h.throughput * sampled_brdf_weight(brdf, cos_theta);
         }
 
         // Russian roulette with optional adaptive threshold (A16)

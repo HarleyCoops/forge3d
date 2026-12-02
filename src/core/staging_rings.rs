@@ -4,10 +4,14 @@
 //! automatic wrap-around and fence-based synchronization to prevent buffer reuse
 //! before completion.
 
+use crate::core::error::RenderResult;
 use crate::core::fence_tracker::FenceTracker;
 use crate::core::memory_tracker::global_tracker;
+use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
 use std::sync::{Arc, Mutex};
-use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device, Queue};
+use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder, Device, Queue, Texture};
+
+const COPY_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
 
 /// Statistics for staging ring buffer usage
 #[derive(Debug, Clone, Default)]
@@ -28,7 +32,7 @@ pub struct StagingStats {
 #[derive(Debug)]
 struct StagingBuffer {
     /// WGPU buffer handle
-    buffer: Buffer,
+    buffer: TrackedBuffer,
     /// Current offset within the buffer
     offset: u64,
     /// Size of this buffer
@@ -38,20 +42,23 @@ struct StagingBuffer {
 }
 
 impl StagingBuffer {
-    fn new(device: &Device, size: u64, label: Option<&str>) -> Self {
-        let buffer = device.create_buffer(&BufferDescriptor {
-            label,
-            size,
-            usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
-            mapped_at_creation: false,
-        });
+    fn new(device: &Device, size: u64, label: Option<&str>) -> RenderResult<Self> {
+        let buffer = tracked_create_buffer(
+            device,
+            &BufferDescriptor {
+                label,
+                size,
+                usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        )?;
 
-        Self {
+        Ok(Self {
             buffer,
             offset: 0,
             size,
             in_use: false,
-        }
+        })
     }
 
     fn reset(&mut self) {
@@ -60,7 +67,7 @@ impl StagingBuffer {
     }
 
     fn can_allocate(&self, requested_size: u64) -> bool {
-        !self.in_use && (self.offset + requested_size <= self.size)
+        self.offset + requested_size <= self.size
     }
 
     fn allocate(&mut self, size: u64) -> Option<u64> {
@@ -85,12 +92,6 @@ pub struct StagingRing {
     fence_tracker: Arc<Mutex<FenceTracker>>,
     /// Statistics tracking
     stats: Arc<Mutex<StagingStats>>,
-    /// Device reference for buffer creation
-    #[allow(dead_code)]
-    device: Arc<Device>,
-    /// Queue reference for fence submission
-    #[allow(dead_code)]
-    queue: Arc<Queue>,
 }
 
 impl StagingRing {
@@ -121,11 +122,11 @@ impl StagingRing {
         queue: Arc<Queue>,
         ring_count: usize,
         buffer_size: u64,
-    ) -> Self {
+    ) -> RenderResult<Self> {
         let mut buffers = Vec::with_capacity(ring_count);
         for i in 0..ring_count {
             let label = format!("StagingRing_Buffer_{}", i);
-            buffers.push(StagingBuffer::new(&device, buffer_size, Some(&label)));
+            buffers.push(StagingBuffer::new(&device, buffer_size, Some(&label))?);
         }
 
         let stats = StagingStats {
@@ -141,16 +142,14 @@ impl StagingRing {
             current_index: 0,
             fence_tracker: Arc::new(Mutex::new(FenceTracker::new(device.clone(), queue.clone()))),
             stats: Arc::new(Mutex::new(stats)),
-            device,
-            queue,
         };
         instance.publish_stats();
-        instance
+        Ok(instance)
     }
 
     /// Get the current active staging buffer
     pub fn current(&self) -> &Buffer {
-        &self.buffers[self.current_index].buffer
+        self.buffers[self.current_index].buffer.inner()
     }
 
     /// Get current buffer with allocation offset
@@ -163,7 +162,7 @@ impl StagingRing {
                 stats.current_ring_index = self.current_index;
             }
             self.publish_stats();
-            return Some((&self.buffers[self.current_index].buffer, offset));
+            return Some((self.buffers[self.current_index].buffer.inner(), offset));
         }
 
         // Current buffer is full, try to advance
@@ -175,7 +174,7 @@ impl StagingRing {
                     stats.current_ring_index = self.current_index;
                 }
                 self.publish_stats();
-                return Some((&self.buffers[self.current_index].buffer, offset));
+                return Some((self.buffers[self.current_index].buffer.inner(), offset));
             }
         }
 
@@ -185,6 +184,147 @@ impl StagingRing {
         }
         self.publish_stats();
         None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_texture_region(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        queue: &Queue,
+        texture: &Texture,
+        origin: wgpu::Origin3d,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        bytes_per_pixel: u32,
+    ) -> bool {
+        if width == 0 || height == 0 || bytes_per_pixel == 0 {
+            return false;
+        }
+        let bytes_per_row = width.saturating_mul(bytes_per_pixel);
+        let expected_len = bytes_per_row as usize * height as usize;
+        if data.len() != expected_len {
+            return false;
+        }
+
+        let padded_bytes_per_row = align_to(bytes_per_row, COPY_BYTES_PER_ROW_ALIGNMENT);
+        let upload_size = padded_bytes_per_row as u64 * height as u64;
+        let Some((buffer, offset)) = self.allocate(upload_size) else {
+            return false;
+        };
+
+        if padded_bytes_per_row == bytes_per_row {
+            queue.write_buffer(buffer, offset, data);
+        } else {
+            let mut padded = vec![0u8; upload_size as usize];
+            for row in 0..height as usize {
+                let src_start = row * bytes_per_row as usize;
+                let dst_start = row * padded_bytes_per_row as usize;
+                padded[dst_start..dst_start + bytes_per_row as usize]
+                    .copy_from_slice(&data[src_start..src_start + bytes_per_row as usize]);
+            }
+            queue.write_buffer(buffer, offset, &padded);
+        }
+
+        encoder.copy_buffer_to_texture(
+            wgpu::ImageCopyBuffer {
+                buffer,
+                layout: wgpu::ImageDataLayout {
+                    offset,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::ImageCopyTexture {
+                texture,
+                mip_level: 0,
+                origin,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
+    }
+
+    /// Upload a block-compressed texture region without expanding it in host
+    /// memory. `width`/`height` and `origin` are expressed in texels; buffer
+    /// rows are expressed in compression blocks as required by wgpu.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_compressed_texture_region(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        queue: &Queue,
+        texture: &Texture,
+        origin: wgpu::Origin3d,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        block_width: u32,
+        block_height: u32,
+        bytes_per_block: u32,
+    ) -> bool {
+        if width == 0
+            || height == 0
+            || block_width == 0
+            || block_height == 0
+            || bytes_per_block == 0
+            || !width.is_multiple_of(block_width)
+            || !height.is_multiple_of(block_height)
+            || !origin.x.is_multiple_of(block_width)
+            || !origin.y.is_multiple_of(block_height)
+        {
+            return false;
+        }
+        let block_rows = height / block_height;
+        let bytes_per_row = (width / block_width).saturating_mul(bytes_per_block);
+        if data.len() != bytes_per_row as usize * block_rows as usize {
+            return false;
+        }
+        let padded_bytes_per_row = align_to(bytes_per_row, COPY_BYTES_PER_ROW_ALIGNMENT);
+        let upload_size = padded_bytes_per_row as u64 * block_rows as u64;
+        let Some((buffer, offset)) = self.allocate(upload_size) else {
+            return false;
+        };
+        if padded_bytes_per_row == bytes_per_row {
+            queue.write_buffer(buffer, offset, data);
+        } else {
+            let mut padded = vec![0u8; upload_size as usize];
+            for row in 0..block_rows as usize {
+                let src_start = row * bytes_per_row as usize;
+                let dst_start = row * padded_bytes_per_row as usize;
+                padded[dst_start..dst_start + bytes_per_row as usize]
+                    .copy_from_slice(&data[src_start..src_start + bytes_per_row as usize]);
+            }
+            queue.write_buffer(buffer, offset, &padded);
+        }
+        encoder.copy_buffer_to_texture(
+            wgpu::ImageCopyBuffer {
+                buffer,
+                layout: wgpu::ImageDataLayout {
+                    offset,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    // ImageDataLayout uses compression-block rows for
+                    // block-compressed textures, not texel rows.
+                    rows_per_image: Some(block_rows),
+                },
+            },
+            wgpu::ImageCopyTexture {
+                texture,
+                mip_level: 0,
+                origin,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
     }
 
     /// Advance to the next ring buffer with fence synchronization
@@ -249,36 +389,50 @@ impl StagingRing {
     }
 }
 
+fn align_to(value: u32, alignment: u32) -> u32 {
+    if alignment == 0 {
+        return value;
+    }
+    value.div_ceil(alignment) * alignment
+}
+
+impl Drop for StagingRing {
+    fn drop(&mut self) {
+        global_tracker().clear_staging_stats();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wgpu::{Backends, DeviceDescriptor, Features, Instance, Limits, RequestAdapterOptions};
+    use wgpu::{Backends, DeviceDescriptor, Instance, RequestAdapterOptions};
 
-    async fn create_test_device() -> (Arc<Device>, Arc<Queue>) {
+    async fn create_test_device() -> Option<(Arc<Device>, Arc<Queue>)> {
         let instance = Instance::new(wgpu::InstanceDescriptor {
             backends: Backends::all(),
             dx12_shader_compiler: Default::default(),
-            flags: wgpu::InstanceFlags::default(),
+            flags: crate::core::gpu::instance_flags(Backends::all()),
             gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
         });
 
         let adapter = instance
             .request_adapter(&RequestAdapterOptions::default())
-            .await
-            .expect("Failed to get adapter");
+            .await?;
 
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor::default(), None)
             .await
-            .expect("Failed to get device");
+            .ok()?;
 
-        (Arc::new(device), Arc::new(queue))
+        Some((Arc::new(device), Arc::new(queue)))
     }
 
     #[tokio::test]
     async fn test_staging_ring_creation() {
-        let (device, queue) = create_test_device().await;
-        let ring = StagingRing::new(device, queue, 3, 1024);
+        let Some((device, queue)) = create_test_device().await else {
+            return;
+        };
+        let ring = StagingRing::new(device, queue, 3, 1024).expect("alloc");
 
         let stats = ring.stats();
         assert_eq!(stats.ring_count, 3);
@@ -289,8 +443,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_staging_allocation() {
-        let (device, queue) = create_test_device().await;
-        let mut ring = StagingRing::new(device, queue, 3, 1024);
+        let Some((device, queue)) = create_test_device().await else {
+            return;
+        };
+        let mut ring = StagingRing::new(device, queue, 3, 1024).expect("alloc");
 
         // Test allocation
         let result = ring.allocate(256);
@@ -301,25 +457,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_multiple_allocations_share_current_ring() {
+        let Some((device, queue)) = create_test_device().await else {
+            return;
+        };
+        let mut ring = StagingRing::new(device, queue, 3, 1024).expect("alloc");
+
+        let first_offset = ring.allocate(128).map(|(_, offset)| offset);
+        let second_offset = ring.allocate(256).map(|(_, offset)| offset);
+
+        assert_eq!(first_offset, Some(0));
+        assert_eq!(second_offset, Some(128));
+        let stats = ring.stats();
+        assert_eq!(stats.bytes_in_flight, 384);
+        assert_eq!(stats.current_ring_index, 0);
+    }
+
+    #[tokio::test]
     async fn test_buffer_wrap_around() {
-        let (device, queue) = create_test_device().await;
-        let mut ring = StagingRing::new(device, queue, 3, 512);
+        let Some((device, queue)) = create_test_device().await else {
+            return;
+        };
+        let mut ring = StagingRing::new(device, queue, 3, 512).expect("alloc");
 
         // Fill current buffer
         let _alloc1 = ring.allocate(512);
         assert!(_alloc1.is_some());
 
         // This should try to advance to next buffer
-        let result = ring.allocate(256);
+        let allocated = ring.allocate(256).is_some();
 
         let stats = ring.stats();
         // Should have attempted to advance (may fail due to fence not being ready)
-        assert!(stats.buffer_stalls > 0 || result.is_some());
-    }
-}
-
-impl Drop for StagingRing {
-    fn drop(&mut self) {
-        global_tracker().clear_staging_stats();
+        assert!(stats.buffer_stalls > 0 || allocated);
     }
 }

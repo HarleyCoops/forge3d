@@ -7,12 +7,12 @@
 struct ShadowPassUniforms {
     // Light view-projection matrix for this cascade (64 bytes)
     light_view_proj: mat4x4<f32>,
-    // Terrain params: (spacing, height_exag, height_min, height_max) (16 bytes)
+    // Terrain params: (terrain_span, z_scale, min_h, max_h) (16 bytes)
     terrain_params: vec4<f32>,
-    // Grid params: (grid_resolution, _pad, _pad, _pad) (16 bytes)
+    // Grid params: (grid size (0=DEM), Y-up flag, _pad, _pad) (16 bytes)
     grid_params: vec4<f32>,
     // Height curve params: (mode, strength, power, _pad) (16 bytes)
-    // mode: 0=linear, 1=pow, 2=smoothstep, 3=lut (not supported)
+    // mode: 0=linear, 1=pow, 2=smoothstep, 3=lut
     height_curve: vec4<f32>,
 }
 
@@ -25,53 +25,96 @@ var height_tex: texture_2d<f32>;
 @group(0) @binding(2)
 var height_samp: sampler;
 
+@group(0) @binding(3)
+var height_curve_lut_tex: texture_2d<f32>;
+
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
 }
 
-/// Apply height curve to normalized height value (matching main shader)
+fn height_curve_lut_sample(t: f32) -> f32 {
+    let dims = textureDimensions(height_curve_lut_tex, 0);
+    let max_x = max(i32(dims.x) - 1, 0);
+    let u = clamp(t, 0.0, 1.0);
+    let x = i32(round(u * f32(max_x)));
+    return textureLoad(height_curve_lut_tex, vec2<i32>(x, 0), 0).r;
+}
+
+// Keep the shadow caster on the same portable R32Float sampling path as the
+// visible terrain. R32Float is not filterable on every supported adapter, so
+// reconstruct bilinear filtering explicitly instead of relying on a sampler.
+fn shadow_height_footprint(uv: vec2<f32>) -> vec3<f32> {
+    let dimensions = textureDimensions(height_tex, 0);
+    let max_x = max(i32(dimensions.x) - 1, 0);
+    let max_y = max(i32(dimensions.y) - 1, 0);
+    let texel_x = det_barrier(clamp(uv.x, 0.0, 1.0) * f32(max_x));
+    let texel_y = det_barrier(clamp(uv.y, 0.0, 1.0) * f32(max_y));
+    let x0 = i32(floor(texel_x));
+    let y0 = i32(floor(texel_y));
+    let x1 = clamp(x0 + 1, 0, max_x);
+    let y1 = clamp(y0 + 1, 0, max_y);
+    let blend = clamp(
+        vec2<f32>(texel_x - f32(x0), texel_y - f32(y0)),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+
+    let h00 = textureLoad(height_tex, vec2<i32>(x0, y0), 0).rg;
+    let h10 = textureLoad(height_tex, vec2<i32>(x1, y0), 0).rg;
+    let h01 = textureLoad(height_tex, vec2<i32>(x0, y1), 0).rg;
+    let h11 = textureLoad(height_tex, vec2<i32>(x1, y1), 0).rg;
+    return height_footprint(h00, h10, h01, h11, blend);
+}
+
+fn sample_height_bilinear(uv: vec2<f32>) -> f32 {
+    return shadow_height_footprint(uv).x;
+}
+
+/// Apply height curve to normalized height value (matching main shader exactly)
 /// t: input normalized height [0, 1]
 /// Returns: curved normalized height [0, 1]
 fn apply_height_curve(t: f32) -> f32 {
     let mode = u32(u_shadow.height_curve.x + 0.5);
     let strength = clamp(u_shadow.height_curve.y, 0.0, 1.0);
-    let power = max(u_shadow.height_curve.z, 0.01);
-    
+
     if (strength <= 0.0) {
         return t;
     }
-    
+
     var curved = t;
-    if (mode == 1u) { // pow
-        curved = pow(t, power);
-    } else if (mode == 2u) { // smoothstep
-        curved = t * t * (3.0 - 2.0 * t);
+    if (mode == 1u) {
+        let power = max(u_shadow.height_curve.z, 0.01);
+        curved = det_pow(t, power);
+    } else if (mode == 2u) {
+        curved = det_barrier(t * t) * (3.0 - det_barrier(2.0 * t));
+    } else if (mode == 3u) {
+        curved = height_curve_lut_sample(t);
     }
-    // mode 3 (lut) not supported in shadow pass, falls back to linear
-    
-    return mix(t, curved, strength);
+
+    return det_mix(t, curved, strength);
 }
 
 /// Vertex shader for shadow depth pass
 /// Uses vertex_index to generate a grid of vertices covering the terrain
 @vertex
 fn vs_shadow(@builtin(vertex_index) vertex_id: u32) -> VertexOutput {
+    det_seed(f32(vertex_id));
     var out: VertexOutput;
     
-    // Extract parameters from packed vec4s
-    let terrain_spacing = u_shadow.terrain_params.x;
-    let height_exag = u_shadow.terrain_params.y;
+    // Extract parameters in the order uploaded by the native terrain renderer.
+    let terrain_span = u_shadow.terrain_params.x;
+    let z_scale = u_shadow.terrain_params.y;
     let height_min = u_shadow.terrain_params.z;
     let height_max = u_shadow.terrain_params.w;
-    
-    // DEBUG: Verify parameters are sane
-    // If height_min is ~0 instead of ~3363, there's a uniform mismatch
-    // Expected values: terrain_spacing~1, height_exag~2, height_min~3363, height_max~4055
-    let grid_res = u32(u_shadow.grid_params.x);
+    var grid_res = vec2<u32>(u32(u_shadow.grid_params.x));
+    if (u_shadow.grid_params.x == 0.0) {
+        grid_res = max(textureDimensions(height_tex, 0), vec2<u32>(2u));
+    }
     
     // Decode vertex position from index
-    // We're rendering as triangles, 6 vertices per quad, (grid_res-1)^2 quads
-    let quads_per_row = grid_res - 1u;
+    // Six vertices per quad in a width-by-height grid.
+    let quads_per_row = grid_res.x - 1u;
     
     // Which quad and which vertex within the quad
     let triangle_idx = vertex_id / 3u;
@@ -104,39 +147,41 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32) -> VertexOutput {
     
     // Convert grid position to UV [0,1]
     let uv = vec2<f32>(
-        f32(grid_x) / f32(grid_res - 1u),
-        f32(grid_y) / f32(grid_res - 1u)
+        det_div(f32(grid_x), f32(grid_res.x - 1u)),
+        det_div(f32(grid_y), f32(grid_res.y - 1u))
     );
     
-    // Sample height from heightmap
-    let h_raw = textureSampleLevel(height_tex, height_samp, uv, 0.0).r;
+    let h_raw = det_barrier(sample_height_bilinear(uv));
     
-    // Normalize height to [0,1] range (same as main shader's get_height_geom_t)
-    let h_range = max(height_max - height_min, 1e-6);
-    let h_norm = clamp((h_raw - height_min) / h_range, 0.0, 1.0);
-    
-    // Apply height curve (MUST match main shader for shadow consistency)
-    let h_curved = apply_height_curve(h_norm);
-    
-    // SHADOW-NORMALIZED height calculation:
-    // For shadow mapping, we normalize Z to [0, height_exag] range to match XY scale [-0.5, 0.5]
-    // This ensures the terrain aspect ratio is reasonable for shadow calculations.
-    // Note: This differs from the main shader's world_z which uses raw meters.
-    let world_z = h_curved * height_exag;  // Normalized: [0, height_exag]
-    
-    // Map UV to world XY (terrain centered at origin)
-    let world_xy = (uv - vec2<f32>(0.5, 0.5)) * terrain_spacing;
-    let world_pos = vec3<f32>(world_xy.x, world_xy.y, world_z);
+    // Match terrain_pbr_pom.wgsl::normalize_for_shadow exactly.
+    let world_xy = (uv - vec2<f32>(0.5)) * terrain_span;
+    let height_range = max(height_max - height_min, 1e-6);
+    let height_normalized = clamp(det_div(h_raw - height_min, height_range), 0.0, 1.0);
+    let height_curved = apply_height_curve(height_normalized);
+    let world_z = height_curved * z_scale;
+    let world_height = det_mix(height_min, height_max, height_curved) * z_scale;
+    let world_pos = select(
+        vec3<f32>(world_xy, world_z),
+        vec3<f32>(world_xy.x, world_height, world_xy.y),
+        u_shadow.grid_params.y != 0.0,
+    );
     
     // Transform to light clip space
-    out.clip_position = u_shadow.light_view_proj * vec4<f32>(world_pos, 1.0);
+    out.clip_position = det_mat4_mul_vec4(
+        u_shadow.light_view_proj,
+        vec4<f32>(world_pos, 1.0),
+    );
     
+    out.uv = uv;
     return out;
 }
 
 /// Fragment shader for shadow depth pass
 /// No color output - depth is written automatically
 @fragment
-fn fs_shadow() {
-    // No-op: depth is written automatically by the rasterizer
+fn fs_shadow(in: VertexOutput) {
+    det_seed(in.clip_position.x);
+    if (textureNumLevels(height_tex) > 1u && shadow_height_footprint(in.uv).y < 0.5) {
+        discard;
+    }
 }

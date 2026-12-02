@@ -1,0 +1,1082 @@
+from __future__ import annotations
+
+import os
+import re
+import textwrap
+from pathlib import Path
+
+import yaml
+
+
+ROOT = Path(
+    os.environ.get("FORGE3D_CI_CONTRACT_ROOT", Path(__file__).resolve().parents[1])
+)
+UPLOAD_STEP = re.compile(
+    r"(?ms)^      - (?:name|uses):.*?"
+    r"(?=^      - (?:name|uses):|^  [A-Za-z0-9_-]+:|\Z)"
+)
+
+
+class _UniqueKeyLoader(yaml.BaseLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key ({key})",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _workflow(name: str) -> str:
+    return (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+
+
+def _workflow_data(name: str) -> dict:
+    data = yaml.load(_workflow(name), Loader=yaml.BaseLoader)
+    assert isinstance(data, dict), f"{name} is not a workflow mapping"
+    assert isinstance(data.get("jobs"), dict), f"{name} has no jobs mapping"
+    return data
+
+
+def test_anamnesis_public_scene_lane_enables_verified_windows_terrain() -> None:
+    job = _workflow_data("ci.yml")["jobs"]["test-anamnesis-hermeticity"]
+    assert job["runs-on"] == ["self-hosted", "Windows", "X64", "forge3d-gpu", "gpu-nvidia"]
+    assert job["env"]["FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN"] == "1"
+    assert job["env"]["FORGE3D_TEST_INSTALLED_WHEEL"] == "1"
+    steps = job["steps"]
+    hardware = next(step for step in steps if "--require-nvidia-vulkan" in step.get("run", ""))
+    runtime = next(step for step in steps if step.get("name") == "Require public scene terrain runtimes")
+    acceptance = next(step for step in steps if "test_native_production_10000_mutations" in step.get("run", ""))
+    assert steps.index(hardware) < steps.index(runtime) < steps.index(acceptance)
+    for probe in ("_terrain_renderer_runtime_available", "terrain_rendering_available"):
+        assert f"if not {probe}():" in runtime["run"]
+    assert "raise SystemExit" in runtime["run"]
+    assert "exit $LASTEXITCODE" in runtime["run"]
+    assert "test_public_scene_600_frame_acceptance" in acceptance["run"]
+    assert "test_public_scene_600_frame_fresh_process_acceptance" in acceptance["run"]
+    assert "test_native_provenance_feedback_survives_normal_derivatives" in acceptance["run"]
+    assert "assert_junit_zero_skips.py" in acceptance["run"]
+    for step in (hardware, runtime, acceptance):
+        assert "continue-on-error" not in step
+    assert "continue-on-error" not in job
+
+
+def test_paths_filter_literals_are_valid_yaml_without_duplicate_keys() -> None:
+    workflow = _workflow("ci.yml")
+    steps = re.findall(
+        r"(?ms)^      - .*?uses: dorny/paths-filter@v3.*?(?=^      - |^  \S|\Z)",
+        workflow,
+    )
+    assert steps, "ci.yml has no dorny/paths-filter steps"
+    for step in steps:
+        match = re.search(
+            r"(?ms)^          filters: \|\n(?P<body>(?:^ {12}.*(?:\n|\Z))*)",
+            step,
+        )
+        assert match, "dorny/paths-filter step has no literal filters mapping"
+        filters = yaml.load(
+            textwrap.dedent(match.group("body")), Loader=_UniqueKeyLoader
+        )
+        assert isinstance(filters, dict) and filters
+
+
+def _job(workflow: str, name: str) -> str:
+    match = re.search(
+        rf"(?ms)^  {re.escape(name)}:.*?(?=^  [A-Za-z0-9_-]+:|\Z)",
+        workflow,
+    )
+    assert match, f"missing workflow job: {name}"
+    return match.group()
+
+
+def _artifact_step(workflow: str, artifact: str) -> str:
+    for step in _upload_steps(workflow):
+        if re.search(rf"(?m)^\s+name: {re.escape(artifact)}$", step):
+            return step
+    raise AssertionError(f"missing artifact upload: {artifact}")
+
+
+def _upload_steps(workflow: str) -> list[str]:
+    return [
+        step
+        for step in UPLOAD_STEP.findall(workflow)
+        if "uses: actions/upload-artifact@v4" in step
+    ]
+
+
+def test_ci_cost_controls_are_scoped_and_retained() -> None:
+    workflow = _workflow("ci.yml")
+    jobs = _workflow_data("ci.yml")["jobs"]
+    tessella_enabled = "test-tessella-gpu" in jobs
+
+    concurrency = re.search(r"(?ms)^concurrency:\n.*?(?=^env:)", workflow)
+    assert concurrency
+    body = concurrency.group()
+    assert "format('pr-{0}', github.event.pull_request.number)" in body
+    assert "format('manual-{0}', github.ref_name)" in body
+    assert "format('run-{0}', github.run_id)" in body
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request'" in body
+
+    trigger = workflow.split("\npermissions:", 1)[0]
+    assert "types: [opened, synchronize, reopened, ready_for_review]" in trigger
+    assert "labeled" not in trigger
+    assert "unlabeled" not in trigger
+    scopes = ["core", "full", "determinism", "m06", "f3dz", "anamnesis", "helios"]
+    if tessella_enabled:
+        scopes.append("tessella")
+    for scope in scopes:
+        assert f"          - {scope}" in trigger
+
+    preflight = _job(workflow, "preflight")
+    assert "name: Checkout trusted CI contracts" in preflight
+    if "name: Checkout trusted CI contracts" in preflight:
+        live_base_ref = (
+            "ref: ${{ github.event_name == 'pull_request' && "
+            "format('refs/heads/{0}', github.base_ref) || github.sha }}"
+        )
+        assert preflight.count(live_base_ref) == 1
+        assert "name: Snapshot live policy base" in preflight
+        assert "id: policy-base" in preflight
+        assert 'echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"' in preflight
+        assert "name: Resolve protected policy base for manual acceptance" in preflight
+        assert "POLICY_BRANCH: ${{ github.event.repository.default_branch }}" in preflight
+        assert 'refs/remotes/origin/${POLICY_BRANCH}' in preflight
+        assert "ref: ${{ steps.policy-base.outputs.sha }}" in preflight
+        assert "path: .ci-contracts" in preflight
+        assert "POLICY_BASE_SHA: ${{ steps.policy-base.outputs.sha }}" in preflight
+        assert 'test "$(git rev-parse HEAD)" = "$POLICY_BASE_SHA"' in preflight
+        assert 'git config --local user.name "github-actions[bot]"' in preflight
+        assert (
+            "git config --local user.email "
+            '"41898282+github-actions[bot]@users.noreply.github.com"' in preflight
+        )
+        assert 'git merge --no-commit --no-ff "$PR_HEAD_SHA"' in preflight
+        assert 'test "$(git rev-parse MERGE_HEAD)" = "$PR_HEAD_SHA"' in preflight
+        assert "name: Materialize manual-dispatch candidate tree" in preflight
+        assert "CANDIDATE_HEAD_SHA: ${{ github.sha }}" in preflight
+        assert 'git merge --no-commit --no-ff "$CANDIDATE_HEAD_SHA"' in preflight
+        assert 'test "$(git rev-parse MERGE_HEAD)" = "$CANDIDATE_HEAD_SHA"' in preflight
+        assert "working-directory: .ci-contracts" in preflight
+        assert "FORGE3D_CI_CONTRACT_ROOT: ${{ github.workspace }}" in preflight
+        assert "PYTHONPATH: ${{ github.workspace }}/.ci-contracts" in preflight
+    else:
+        assert "name: Checkout evaluated workflow state" in preflight
+        assert "ref: ${{ github.sha }}" in preflight
+        assert 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in preflight
+        assert "base-added policy tests are available" in preflight
+    assert "tests/test_ci_cost_controls.py" in preflight
+    assert "tests/test_ci_lfs_fanout.py" in preflight
+    assert "tests/test_determinism_matrix.py" in preflight
+    for job_name in (
+        "prepare-lfs-fixtures",
+        "terrain-golden-paths",
+        "test-rust",
+        "test-orbis-wasm",
+        "build-wheel-windows",
+        "build-wheel-linux",
+        "build-wheel-macos",
+        "build-wheel-linux-arm",
+        "build-docs",
+    ):
+        assert "needs: preflight" in _job(workflow, job_name)
+
+    for platform in ("windows", "linux", "macos", "linux-arm"):
+        job = _job(workflow, f"build-wheel-{platform}")
+        assert "uses: ./.github/workflows/build-wheel.yml" in job
+        assert f"artifact: wheels-{platform}" in job
+
+    core = _job(workflow, "test-python-core")
+    assert "runner: ubuntu-latest" in core
+    assert "python_versions: '[\"3.11\"]'" in core
+    assert "test_mode: full" in core
+    for job_name in (
+        "test-python-compat-linux",
+        "test-python-compat-windows",
+        "test-python-compat-macos",
+    ):
+        assert "test_mode: compatibility" in _job(workflow, job_name)
+    assert 'python_versions: \'["3.10", "3.13"]\'' in _job(
+        workflow, "test-python-compat-linux"
+    )
+    for job_name in (
+        "test-python-full-linux",
+        "test-python-full-windows",
+        "test-python-full-macos",
+    ):
+        job = _job(workflow, job_name)
+        assert "github.event_name == 'schedule'" in job
+        assert "inputs.scope == 'full'" in job
+        assert 'python_versions: \'["3.10", "3.11", "3.12", "3.13"]\'' in job
+
+    assert "retention-days: 1" in _artifact_step(
+        _job(workflow, "prepare-lfs-fixtures"), "lfs-fixture-bundles"
+    )
+    wheel_workflow = _workflow("build-wheel.yml")
+    assert "retention-days: 1" in _artifact_step(
+        _job(wheel_workflow, "build"), "${{ inputs.artifact }}"
+    )
+    for job, artifact in (
+        ("test-terminus-fuzz", "terminus-fuzzer-evidence"),
+        ("test-golden-images", "golden-lane-marker"),
+        ("test-golden-images", "visual-golden-diffs"),
+    ):
+        assert "retention-days: 7" in _artifact_step(_job(workflow, job), artifact)
+
+    physical_artifacts = [
+        ("test-substratia-gpu", "substratia-metal-diagnostic-evidence"),
+        ("test-golden-images-nvidia", "visual-gpu-evidence"),
+        ("test-substratia-gpu-nvidia", "substratia-nvidia-physical-gpu-evidence"),
+        ("test-m06-full-geospatial-viewer", "m06-full-geospatial-viewer-evidence"),
+        ("test-f3dz-gpu", "f3dz-physical-gpu-evidence"),
+        ("test-anamnesis-portability-seed", "anamnesis-physical-portable-store"),
+        ("test-anamnesis-portability", "anamnesis-portability-evidence"),
+        ("test-anamnesis-production", "anamnesis-production-evidence"),
+        ("test-anamnesis-hermeticity", "anamnesis-hermeticity-evidence"),
+    ]
+    if tessella_enabled:
+        physical_artifacts.append(
+            ("test-tessella-gpu", "tessella-physical-gpu-evidence")
+        )
+    if "test-helios-gpu" in jobs:
+        physical_artifacts.extend(
+            [
+                (
+                    "test-helios-rust-conservative",
+                    "helios-rust-conservative-${{ github.run_id }}-${{ github.run_attempt }}",
+                ),
+                ("test-helios-gpu", "helios-physical-gpu-evidence"),
+            ]
+        )
+    for job, artifact in physical_artifacts:
+        assert "retention-days: 90" in _artifact_step(_job(workflow, job), artifact)
+
+    substratia = _job(workflow, "test-substratia-gpu")
+    assert "runs-on: macos-14" in substratia
+    assert "inputs.scope == 'full'" in substratia
+    assert "FORGE3D_ALLOW_SOFTWARE_GOLDENS" not in substratia
+    assert "substratia_evidence_report.py" in substratia
+
+    visual_nvidia = _job(workflow, "test-golden-images-nvidia")
+    substratia_nvidia = _job(workflow, "test-substratia-gpu-nvidia")
+    for job in (visual_nvidia, substratia_nvidia):
+        assert "runs-on: [self-hosted, Windows, X64, forge3d-gpu, gpu-nvidia]" in job
+        assert "inputs.scope == 'full'" in job
+        assert "WGPU_BACKEND: vulkan" in job
+        assert "--require-nvidia-vulkan" in job
+        assert "FORGE3D_ALLOW_SOFTWARE_GOLDENS" not in job
+    assert "name: wheels-windows" in visual_nvidia
+    assert "name: wheels-windows" in substratia_nvidia
+    assert "substratia_evidence_report.py" in substratia_nvidia
+
+    assert "sphinx" not in workflow.lower()
+    assert "name: documentation" not in workflow
+    assert "  build-docs:" in workflow
+    assert "cargo doc --workspace" in _job(workflow, "build-docs")
+
+    assert "refresh-recipe-certificates" not in workflow
+    certificate = _workflow("certificate-refresh.yml")
+    certificate_trigger = certificate.split("\npermissions:", 1)[0]
+    assert "  workflow_dispatch:" in certificate_trigger
+    assert "  push:" not in certificate_trigger
+    assert "  pull_request:" not in certificate_trigger
+    assert certificate.count("uses: ./.github/workflows/build-wheel.yml") == 1
+    assert "artifact: certificate-refresh-wheel-windows" in certificate
+    assert "--require-nvidia-vulkan" in certificate
+    assert "ref: ${{ github.sha }}" in certificate
+    assert "github.ref == 'refs/heads/main'" in certificate
+    assert "github.ref_protected" in certificate
+    assert "environment: production-signing" in certificate
+    assert "group: certificate-refresh-production" in certificate
+    assert "retention-days: 90" in _artifact_step(
+        _job(certificate, "refresh"), "refreshed-recipe-certificates"
+    )
+
+
+def test_only_the_small_core_jobs_can_run_on_pr_or_push_events() -> None:
+    """Any new CI job is acceptance-only until this allowlist is reviewed."""
+    workflow = _workflow("ci.yml")
+    jobs = _workflow_data("ci.yml")["jobs"]
+    routine = {"preflight", "test-fast-contract", "pr-core-success"}
+    assert routine <= set(jobs)
+
+    assert jobs["preflight"].get("if") is None
+    assert jobs["test-fast-contract"].get("if") is None
+    assert jobs["pr-core-success"].get("if") == "always()"
+
+    wasm = _job(workflow, "test-orbis-wasm")
+    assert "targets: wasm32-unknown-unknown" in wasm
+    assert "actions/setup-node@v4" in wasm
+    assert "tests/test_orbis_wasm_contract.py -m wasm" in wasm
+    assert "scripts/assert_junit_zero_skips.py orbis-wasm-junit.xml" in wasm
+    assert "github.event_name == 'schedule'" in wasm
+    assert "inputs.scope == 'full'" in wasm
+    acceptance = _job(workflow, "full-acceptance-summary")
+    assert "test-orbis-wasm" in acceptance.split("\n    runs-on:", 1)[0]
+    assert "needs.test-orbis-wasm.result" in acceptance
+
+    for name, job in jobs.items():
+        if name in routine:
+            continue
+        condition = str(job.get("if", ""))
+        assert condition, f"{name} lacks an explicit acceptance-only condition"
+        assert "github.event_name == 'pull_request'" not in condition, name
+        assert "github.event_name == 'push'" not in condition, name
+        assert "run-physical" not in condition, name
+        assert (
+            "github.event_name == 'schedule'" in condition
+            or "github.event_name == 'workflow_dispatch'" in condition
+        ), f"{name} is not routed through schedule or explicit dispatch"
+
+
+def test_aether_closure_lane_is_explicit_and_optional_on_metal() -> None:
+    workflow = _workflow("ci.yml")
+    golden = _job(workflow, "test-golden-images")
+    probe = (ROOT / "scripts" / "terrain_ci_probe.py").read_text(encoding="utf-8")
+
+    # VirtualGpu and software adapters may be useful development paths, but they
+    # are not physical-Metal closure evidence.
+    assert 'PHYSICAL_DEVICE_TYPES = {"discretegpu", "integratedgpu"}' in probe
+    assert 'args.mode in {"sidera-metal", "aether-metal"}' in probe
+    aether_branch = probe.split('if args.mode == "aether-metal":', 1)[1].split(
+        "# Exit-code contract", 1
+    )[0]
+    assert "_adapter_is_physical_metal(probe)" in aether_branch
+    assert "_smoke_render(args.mode)" in aether_branch
+    assert 'write_evidence("failed")' in aether_branch
+    assert "return 3" in aether_branch
+
+    assert "python scripts/terrain_ci_probe.py --mode aether-metal" in golden
+    assert "tests/test_atmosphere_spectral.py" in golden
+    assert "tests/test_atmosphere_reference.py" in golden
+    assert "tests/test_atmosphere_pt_reference.py" in golden
+    assert "tests/test_atmosphere_golden.py" in golden
+    assert 'python scripts/assert_junit_zero_skips.py "$junit"' in golden
+    assert "FORGE3D_AETHER_PHYSICAL_METAL: '1'" in golden
+    assert "FORGE3D_TEST_INSTALLED_WHEEL: '1'" in golden
+    assert "aether_lane=absent" in golden
+    assert "software execution does not prove physical Metal" in golden
+    # Candidate acceptance must never receive production certificate material.
+    assert "FORGE3D_CERT_SIGNING_KEY" not in golden
+    assert "FORGE3D_REQUIRE_PRODUCTION_SIGNING" not in golden
+
+    summary = _job(workflow, "full-acceptance-summary")
+    # The protected NVIDIA lane is the required full-acceptance proof. Metal is
+    # an explicitly opt-in diagnostic and therefore must not gate the summary.
+    assert "needs.test-golden-images.outputs.aether_lane" not in summary
+    assert "test-golden-images," not in summary.split("\n    runs-on:", 1)[0]
+
+
+def test_aether_offline_bake_feature_is_explicit_in_acceptance_and_wheel() -> None:
+    workflow = _workflow("ci.yml")
+    rust_job = _job(workflow, "test-rust")
+    golden_job = _job(workflow, "test-golden-images")
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    maturin = pyproject.split("[tool.maturin]", 1)[1].split("\n[", 1)[0]
+
+    assert "--features atmosphere-bake core::atmosphere" in rust_job
+    assert "atmosphere-bake" in maturin
+    assert "atmosphere_bake_luts(" in golden_job
+    assert "assert h.precomputed is False" in golden_job
+    assert "tests/test_atmosphere_lut_handoff.py" in golden_job
+
+
+def test_publish_cost_controls_are_tag_only_and_retention_aware() -> None:
+    workflow = _workflow("publish.yml")
+    trigger = workflow.split("\npermissions:", 1)[0]
+    assert "  pull_request:" not in trigger
+    assert re.search(r"(?m)^  push:\n    tags:\n      - 'v\*'$", trigger)
+    assert "  workflow_dispatch:" in trigger
+
+    concurrency = re.search(r"(?ms)^concurrency:\n.*?(?=^jobs:)", workflow)
+    assert concurrency
+    assert "group: ${{ github.workflow }}-${{ github.ref }}" in concurrency.group()
+    assert "cancel-in-progress: false" in concurrency.group()
+    assert "queue: max" in concurrency.group()
+
+    publish = _job(workflow, "publish")
+    condition = re.search(r"(?m)^    if: (.+)$", publish)
+    assert condition
+    assert "startsWith(github.ref, 'refs/tags/v')" in condition.group(1)
+    assert "github.event_name == 'push'" in condition.group(1)
+    assert "github.event_name == 'workflow_dispatch'" in condition.group(1)
+    assert "github.event.inputs.dry_run == 'false'" in condition.group(1)
+
+    expected = "retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 1 }}"
+    uploads = _upload_steps(workflow)
+    assert uploads
+    assert all(expected in upload for upload in uploads)
+
+
+def test_determinism_cost_controls_keep_pr_cancellation_and_evidence() -> None:
+    workflow = _workflow("determinism-matrix.yml")
+    trigger = workflow.split("\npermissions:", 1)[0]
+    assert "  workflow_call:" in trigger
+    assert "  workflow_dispatch:" not in trigger
+    assert "  push:" not in trigger
+    assert "  pull_request:" not in trigger
+    assert "maturin develop" not in workflow
+    assert "PyO3/maturin-action" not in workflow
+    assert "actions/download-artifact@v4" in workflow
+    for family in ("run_render", "run_f3dz", "run_anamnesis"):
+        assert family in trigger
+
+    uploads = _upload_steps(workflow)
+    assert uploads
+    assert all("retention-days: 7" in upload for upload in uploads)
+    for artifact in (
+        "f3dz-determinism-${{ matrix.os }}",
+        "determinism-hash-${{ matrix.leg }}",
+        "determinism-hash-wasm",
+        "anamnesis-store-linux",
+        "anamnesis-hosted-consumer-evidence",
+    ):
+        assert "retention-days: 7" in _artifact_step(workflow, artifact)
+
+
+def test_all_workflows_parse_and_local_reusable_calls_are_well_formed() -> None:
+    workflow_dir = ROOT / ".github" / "workflows"
+    parsed = {
+        path.name: _workflow_data(path.name) for path in workflow_dir.glob("*.yml")
+    }
+    assert parsed
+
+    allowed_call_keys = {
+        "name",
+        "uses",
+        "with",
+        "secrets",
+        "strategy",
+        "needs",
+        "if",
+        "permissions",
+        "concurrency",
+    }
+    for caller_name, workflow in parsed.items():
+        for job_name, job in workflow["jobs"].items():
+            if not isinstance(job, dict):
+                continue
+            uses = job.get("uses", "")
+            if not uses.startswith("./.github/workflows/"):
+                continue
+            assert set(job) <= allowed_call_keys, (
+                f"{caller_name}:{job_name} uses unsupported keys for a reusable call: "
+                f"{sorted(set(job) - allowed_call_keys)}"
+            )
+            target_name = Path(uses).name
+            assert (
+                target_name in parsed
+            ), f"{caller_name}:{job_name} calls missing {uses}"
+            target_on = parsed[target_name].get("on", {})
+            assert (
+                isinstance(target_on, dict) and "workflow_call" in target_on
+            ), f"{caller_name}:{job_name} target {target_name} is not reusable"
+            call_contract = target_on["workflow_call"] or {}
+            declared_inputs = call_contract.get("inputs", {})
+            provided_inputs = job.get("with", {}) or {}
+            assert set(provided_inputs) <= set(declared_inputs), (
+                f"{caller_name}:{job_name} passes unknown inputs to {target_name}: "
+                f"{sorted(set(provided_inputs) - set(declared_inputs))}"
+            )
+            required_inputs = {
+                name
+                for name, contract in declared_inputs.items()
+                if str(contract.get("required", "false")).casefold() == "true"
+            }
+            assert required_inputs <= set(provided_inputs), (
+                f"{caller_name}:{job_name} omits required {target_name} inputs: "
+                f"{sorted(required_inputs - set(provided_inputs))}"
+            )
+            for input_name, value in provided_inputs.items():
+                input_type = declared_inputs[input_name].get("type")
+                if input_type == "boolean" and not str(value).startswith("${{"):
+                    assert str(value).casefold() in {
+                        "true",
+                        "false",
+                    }, f"{caller_name}:{job_name} passes non-boolean {input_name}={value}"
+
+
+def test_tessella_acceptance_is_absent_or_exactly_scoped() -> None:
+    workflow = _workflow("ci.yml")
+    paths = _job(workflow, "terrain-golden-paths")
+    assert "tessella: ${{ steps.filter.outputs.tessella }}" in paths
+    assert "            tessella:" in paths
+
+    baseline_paths = (
+        "src/terrain/renderer/virtual_texture.rs",
+        "src/core/feedback_buffer.rs",
+        "src/core/screen_space_effects/hzb.rs",
+        "src/shaders/hzb_build.wgsl",
+        "tests/test_terrain_vt_pbr_families.py",
+        "tests/test_tv20_virtual_texturing.py",
+    )
+    for path in baseline_paths:
+        assert f"              - '{path}'" in paths
+
+    # Main may reserve the classifier without running a TESSELLA lane. If a
+    # candidate introduces one, admit only the exact fail-closed physical lane
+    # and aggregate contract reviewed here.
+    jobs = _workflow_data("ci.yml")["jobs"]
+    tessella_jobs = []
+    tessella_markers = baseline_paths + (
+        "src/terrain/culling/two_phase.rs",
+        "src/shaders/hzb_cull.wgsl",
+        "scripts/tessella_evidence_contract.py",
+        "scripts/tessella_evidence_provenance.py",
+        "scripts/tessella_evidence_report.py",
+        "scripts/tessella_evidence_thresholds.py",
+        "tests/test_vt_out_of_core.py",
+        "tests/test_hzb_culling.py",
+        "tests/test_visibility_buffer.py",
+        "tests/test_bc_encoders.py",
+        "tests/test_flythrough_popping.py",
+        "tests/test_vt_request_retention.py",
+        "tests/test_tessella_certificate_evidence.py",
+        "tests/test_tessella_evidence_report.py",
+    )
+    for name, body in jobs.items():
+        if name == "terrain-golden-paths":
+            continue
+        serialized = yaml.safe_dump(body).casefold()
+        physical_domain_job = "self-hosted" in serialized and any(
+            marker in serialized for marker in tessella_markers
+        )
+        if (
+            "tessella" in name.casefold()
+            or "tessella" in serialized
+            or physical_domain_job
+        ):
+            tessella_jobs.append(name)
+    if "test-tessella-gpu" not in jobs:
+        assert (
+            tessella_jobs == []
+        ), f"TESSELLA jobs require an explicit scoped contract: {tessella_jobs}"
+        return
+
+    assert tessella_jobs == ["test-tessella-gpu", "full-acceptance-summary"]
+
+    for path in tessella_markers[len(baseline_paths) :]:
+        assert f"              - '{path}'" in paths
+
+    lane = jobs["test-tessella-gpu"]
+    expected_condition = " ".join(
+        """
+        github.event_name == 'schedule' ||
+        (github.event_name == 'workflow_dispatch' &&
+         (inputs.scope == 'full' || inputs.scope == 'tessella'))
+        """.split()
+    )
+    assert " ".join(lane["if"].split()) == expected_condition
+    assert lane["needs"] == ["build-wheel-windows", "terrain-golden-paths"]
+    assert lane["runs-on"] == [
+        "self-hosted",
+        "Windows",
+        "X64",
+        "forge3d-gpu",
+        "gpu-nvidia",
+    ]
+    assert lane["timeout-minutes"] == "90"
+    assert lane["env"]["WGPU_BACKEND"] == "vulkan"
+    assert lane["env"]["FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN"] == "1"
+    assert lane["env"]["FORGE3D_NO_BOOTSTRAP"] == "1"
+    assert lane["env"]["FORGE3D_TEST_INSTALLED_WHEEL"] == "1"
+    assert lane["env"]["FORGE3D_TESSELLA_REQUIRED_GPU"] == "1"
+
+    lane_text = _job(workflow, "test-tessella-gpu")
+    assert "ref: ${{ github.event.pull_request.head.sha || github.sha }}" in lane_text
+    assert "--require-nvidia-vulkan" in lane_text
+    assert "rustup default stable" in lane_text
+    assert "rust-toolchain.txt" in lane_text
+    assert lane_text.index("rustup default stable") < lane_text.index(
+        "cargo test --release --lib"
+    )
+    assert (
+        "terrain::clipmap::gpu_lod::tests::"
+        "gpu_and_cpu_select_identical_tile_sets_for_1000_cameras" in lane_text
+    )
+    assert (
+        "terrain::culling::two_phase::tests::"
+        "hzb_cull_shader_matches_the_cpu_occlusion_predicate" in lane_text
+    )
+    assert lane_text.count("--ignored --exact --nocapture") == 2
+    acceptance_files = (
+        "test_vt_out_of_core.py",
+        "test_hzb_culling.py",
+        "test_visibility_buffer.py",
+        "test_bc_encoders.py",
+        "test_flythrough_popping.py",
+        "test_vt_request_retention.py",
+        "test_tessella_certificate_evidence.py",
+    )
+    for test_file in acceptance_files:
+        assert test_file in lane_text
+    assert "scripts/tessella_evidence_report.py" in lane_text
+
+    steps = lane["steps"]
+    exact_head_steps = [
+        step for step in steps if "TESSELLA checkout mismatch" in step.get("run", "")
+    ]
+    assert len(exact_head_steps) == 1
+    exact_head_run = exact_head_steps[0]["run"]
+    assert "git rev-parse HEAD" in exact_head_run
+    assert "checked-out-head.txt" in exact_head_run
+    assert "run-context.json" in exact_head_run
+
+    acceptance_steps = [
+        step for step in steps if "tests/test_vt_out_of_core.py" in step.get("run", "")
+    ]
+    assert len(acceptance_steps) == 1
+    acceptance_run = acceptance_steps[0]["run"]
+    for test_file in acceptance_files:
+        assert test_file in acceptance_run
+    assert '--junitxml="$junit"' in acceptance_run
+    assert 'python scripts/assert_junit_zero_skips.py "$junit"' in acceptance_run
+    assert "if ($pytestCode -ne 0) { exit $pytestCode }" in acceptance_run
+    assert "exit $verifyCode" in acceptance_run
+
+    evidence = _artifact_step(lane_text, "tessella-physical-gpu-evidence")
+    assert "if: always()" in evidence
+    assert "if-no-files-found: error" in evidence
+    assert "retention-days: 90" in evidence
+
+    summary = jobs["full-acceptance-summary"]
+    assert "test-tessella-gpu" in summary["needs"]
+    assert "always()" in summary["if"]
+    assert "github.event_name == 'schedule'" in summary["if"]
+    assert "github.event_name == 'workflow_dispatch'" in summary["if"]
+    assert "github.event_name == 'pull_request'" not in summary["if"]
+    assert "github.event_name == 'push'" not in summary["if"]
+    assert "run-physical" not in summary["if"]
+
+    enforcement_steps = [
+        step for step in summary["steps"] if "check_selected()" in step.get("run", "")
+    ]
+    assert len(enforcement_steps) == 1
+    enforcement_run = enforcement_steps[0]["run"]
+    assert (
+        "tessella_selected=\"${{ github.event_name == 'schedule' || "
+        "(github.event_name == 'workflow_dispatch' && (inputs.scope == 'full' || "
+        "inputs.scope == 'tessella')) }}\"" in enforcement_run
+    )
+    assert (
+        'check_selected "$tessella_selected" '
+        "'${{ needs.test-tessella-gpu.result }}' tessella-physical" in enforcement_run
+    )
+
+
+def test_physical_selection_truth_table_and_job_conditions() -> None:
+    jobs = _workflow_data("ci.yml")["jobs"]
+
+    def normalize(value: str) -> str:
+        return " ".join(value.split())
+
+    def expected_condition(scope: str) -> str:
+        return normalize(
+            f"""
+            github.event_name == 'schedule' ||
+            (github.event_name == 'workflow_dispatch' &&
+             (inputs.scope == 'full' || inputs.scope == '{scope}'))
+            """
+        )
+
+    expected = {
+        "test-m06-full-geospatial-viewer": expected_condition("m06"),
+        "test-f3dz-gpu": expected_condition("f3dz"),
+        "test-anamnesis-portability-seed": expected_condition("anamnesis"),
+        "test-anamnesis-portability": expected_condition("anamnesis"),
+        "test-anamnesis-production": expected_condition("anamnesis"),
+        "test-anamnesis-hermeticity": expected_condition("anamnesis"),
+    }
+    if "test-tessella-gpu" in jobs:
+        expected["test-tessella-gpu"] = expected_condition("tessella")
+    for job_name, condition in expected.items():
+        assert normalize(jobs[job_name]["if"]) == condition
+
+    def selected(
+        event: str,
+        *,
+        scope: str = "core",
+        internal: bool = False,
+        labeled: bool = False,
+        path_selected: bool = False,
+        family: str = "m06",
+    ) -> bool:
+        return (
+            event == "schedule"
+            or (event == "workflow_dispatch" and scope in {"full", family})
+        )
+
+    cases = (
+        ({"event": "push", "path_selected": True}, False),
+        ({"event": "pull_request", "path_selected": True}, False),
+        (
+            {
+                "event": "pull_request",
+                "internal": True,
+                "path_selected": True,
+            },
+            False,
+        ),
+        (
+            {
+                "event": "pull_request",
+                "internal": True,
+                "labeled": True,
+                "path_selected": False,
+            },
+            False,
+        ),
+        (
+            {
+                "event": "pull_request",
+                "internal": True,
+                "labeled": True,
+                "path_selected": True,
+            },
+            False,
+        ),
+        ({"event": "schedule"}, True),
+        ({"event": "workflow_dispatch", "scope": "core"}, False),
+        ({"event": "workflow_dispatch", "scope": "full"}, True),
+        ({"event": "workflow_dispatch", "scope": "m06"}, True),
+        ({"event": "workflow_dispatch", "scope": "f3dz"}, False),
+    )
+    for arguments, wanted in cases:
+        assert selected(**arguments) is wanted
+    if "test-tessella-gpu" in jobs:
+        assert (
+            selected("workflow_dispatch", scope="tessella", family="tessella") is True
+        )
+        assert selected("workflow_dispatch", scope="m06", family="tessella") is False
+
+
+def test_full_python_lane_records_measured_timings_and_skips(tmp_path) -> None:
+    from scripts.summarize_python_lane import summarize
+
+    workflow = yaml.load(_workflow("test-python-wheel.yml"), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["test"]
+    # Owner-approved hosted allowances: 35 or 45 minutes; physical Windows stays 90.
+    physical_timeouts = (
+        "${{ inputs.physical_windows_gpu && 90 || 35 }}",
+        "${{ inputs.physical_windows_gpu && 90 || 45 }}",
+    )
+    assert job["timeout-minutes"] in ("35", *physical_timeouts)
+    if job["timeout-minutes"] in physical_timeouts:
+        option = workflow["on"]["workflow_call"]["inputs"]["physical_windows_gpu"]
+        assert option["type"] == "boolean" and option["default"] == "false"
+        assert job["runs-on"] == (
+            '${{ inputs.physical_windows_gpu && fromJSON('
+            '\'["self-hosted", "Windows", "X64", "forge3d-gpu", "gpu-nvidia"]\') || inputs.runner }}'
+        )
+        callers = _workflow_data("ci.yml")["jobs"]
+        windows = callers["test-python-full-windows"]["with"]
+        assert windows["physical_windows_gpu"] == "true"
+        assert windows["test_mode"] == "full"
+        for name, caller in callers.items():
+            if name != "test-python-full-windows":
+                assert "physical_windows_gpu" not in caller.get("with", {})
+    run = next(step for step in job["steps"] if step.get("name") == "Run full default Python lane")
+    assert "--durations=30 -rs --junitxml=python-full-junit.xml" in run["run"]
+    record = next(step for step in job["steps"] if "summarize_python_lane.py" in step.get("run", ""))
+    assert "always()" in record["if"]
+    report = tmp_path / "junit.xml"
+    report.write_text('<testsuites><testsuite><testcase classname="globe" name="constructor" time="0.01"><skipped message="explicit WARP omission"/></testcase><testcase classname="cpu" name="error_contract" time="2"><failure/></testcase></testsuite></testsuites>')
+    text = summarize(report)
+    assert "2 cases, 1 failures, 0 errors, 1 explicit skips" in text
+    assert "explicit WARP omission" in text
+    assert text.index("2.000s: cpu::error_contract") < text.index("0.010s: globe::constructor")
+    assert "ABSENT" in summarize(tmp_path / "missing.xml")
+
+
+def test_full_python_matrix_uses_the_required_exact_head_vtpack_fixture() -> None:
+    jobs = _workflow_data("ci.yml")["jobs"]
+    fixture = jobs["build-vtpack-fixture"]
+    assert fixture["strategy"]["matrix"]["runner"] == [
+        "ubuntu-24.04", "windows-latest", "macos-latest"
+    ]
+    exact_head = "github.event.pull_request.head.sha || github.sha"
+    assert fixture["steps"][0]["with"]["ref"] == "${{ " + exact_head + " }}"
+    build = next(step for step in fixture["steps"] if "cargo build" in step.get("run", ""))
+    assert "cargo build --locked --release --bin forge3d-vtpack" in build["run"]
+    upload = next(
+        step for step in fixture["steps"] if step.get("uses") == "actions/upload-artifact@v4"
+    )
+    steps = _workflow_data("test-python-wheel.yml")["jobs"]["test"]["steps"]
+    download = next(
+        step for step in steps if step.get("name") == "Download exact VT-store fixture tool"
+    )
+    assert download["if"] == "inputs.prebuilt_vtpack"
+    assert download["with"]["name"] == upload["with"]["name"].replace(exact_head, "inputs.ref")
+    assert "build-vtpack-fixture" in jobs["full-acceptance-summary"]["needs"]
+    for platform in ("linux", "windows", "macos"):
+        matrix = jobs[f"test-python-full-{platform}"]
+        assert matrix["if"] == fixture["if"]
+        assert "build-vtpack-fixture" in matrix["needs"]
+        assert matrix["with"]["prebuilt_vtpack"] == "true"
+    assert "prebuilt_vtpack" not in jobs["test-python-core"]["with"]
+
+
+def test_full_windows_python_requires_physical_adapter_without_reducing_coverage() -> None:
+    jobs = _workflow_data("ci.yml")["jobs"]
+    windows = jobs["test-python-full-windows"]
+    assert windows["with"]["physical_windows_gpu"] == "true"
+    assert windows["with"]["python_versions"] == '["3.10", "3.11", "3.12", "3.13"]'
+    assert windows["with"]["test_mode"] == "full"
+    assert windows["with"]["restore_lfs"] == "true"
+    assert "test-python-full-windows" in jobs["full-acceptance-summary"]["needs"]
+    assert "continue-on-error" not in windows
+    for name, job in jobs.items():
+        if name != "test-python-full-windows":
+            assert "physical_windows_gpu" not in job.get("with", {})
+
+    workflow = _workflow_data("test-python-wheel.yml")
+    assert workflow["on"]["workflow_call"]["inputs"]["physical_windows_gpu"]["default"] == "false"
+    job = workflow["jobs"]["test"]
+    assert job["runs-on"] == (
+        '${{ inputs.physical_windows_gpu && fromJSON('
+        '\'["self-hosted", "Windows", "X64", "forge3d-gpu", "gpu-nvidia"]\') || inputs.runner }}'
+    )
+    steps = job["steps"]
+    configure = next(step for step in steps if step.get("name") == "Configure physical Windows acceptance")
+    assert configure["if"] == "inputs.physical_windows_gpu"
+    for value in ("FORGE3D_TEST_INSTALLED_WHEEL=1", "FORGE3D_NO_BOOTSTRAP=1",
+                  "FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN=1", "WGPU_BACKEND=vulkan", "WGPU_BACKENDS=vulkan",
+                  "FORGE3D_DETERMINISM_TEST_BACKEND=vulkan"):
+        assert value in configure["run"]
+    probe = next(step for step in steps if step.get("name") == "Require physical NVIDIA Vulkan terrain adapter")
+    assert probe["if"] == "inputs.physical_windows_gpu"
+    assert "--require-nvidia-vulkan" in probe["run"]
+    assert "exit $LASTEXITCODE" in probe["run"]
+    assert "continue-on-error" not in probe
+    full = next(step for step in steps if step.get("name") == "Run full default Python lane")
+    assert steps.index(probe) < steps.index(full)
+    assert full["if"] == "inputs.test_mode == 'full'"
+    assert "scripts/ci_pytest_lane.py --profile full" in full["run"]
+    assert full["run"].count("--deselect=") == 1  # Existing separately required D02 lane.
+    assert "--ignore" not in full["run"] and " -k " not in full["run"]
+
+
+def test_optional_metal_absence_is_outside_full_verdict() -> None:
+    jobs = _workflow_data("ci.yml")["jobs"]
+    assert "test-substratia-gpu" not in jobs["full-acceptance-summary"]["needs"]
+    diagnostic = jobs["test-substratia-gpu"]
+    assert diagnostic["continue-on-error"] == "true"
+    probe = next(step for step in diagnostic["steps"] if step.get("id") == "metal-probe")
+    assert "run_optional_terrain_probe.py" in probe["run"]
+    controls = next(step for step in diagnostic["steps"] if step.get("name") == "Run optional Metal SUBSTRATIA controls")
+    assert controls["if"] == "steps.metal-probe.outputs.probe == 'positive'"
+    assert "assert_junit_zero_skips.py" in controls["run"]
+
+
+def test_publish_requires_full_ci_before_every_other_job() -> None:
+    jobs = _workflow_data("publish.yml")["jobs"]
+    assert next(iter(jobs)) == "release-full-ci"
+    gate = jobs["release-full-ci"]
+    assert gate["permissions"] == {"contents": "read", "actions": "read"}
+    assert "continue-on-error" not in gate and "if" not in gate
+    verify = next(step for step in gate["steps"] if "run" in step)
+    assert "scripts/require_full_ci.py" in verify["run"]
+    for variable in ("GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_REF_NAME", "GITHUB_EVENT_NAME", "RELEASE_DRY_RUN"):
+        assert f'"${variable}"' in verify["run"]
+    assert verify["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert verify["env"]["RELEASE_DRY_RUN"] == "${{ inputs.dry_run }}"
+    for name, job in jobs.items():
+        if name != "release-full-ci":
+            assert "release-full-ci" in job["needs"], name
+            assert "always()" not in job.get("if", ""), name
+    assert "!(github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true')" in jobs["release-assets"]["if"]
+
+
+def test_wheels_use_the_reviewed_full_ci_rust_toolchain() -> None:
+    rust = _workflow_data("ci.yml")["jobs"]["test-rust"]
+    reviewed = next(step["uses"].split("@", 1)[1] for step in rust["steps"]
+                    if step.get("name") == "Install Rust toolchain")
+    for workflow, job in (("publish.yml", "build-wheels"), ("build-wheel.yml", "build")):
+        steps = _workflow_data(workflow)["jobs"][job]["steps"]
+        build = next(step for step in steps
+                     if step.get("uses") == "PyO3/maturin-action@v1")
+        assert build["with"]["rust-toolchain"] == reviewed == "1.97.1"
+
+
+def test_full_dispatch_scope_is_recorded_in_summary_metadata() -> None:
+    job = _workflow_data("ci.yml")["jobs"]["full-acceptance-summary"]
+    step = job["steps"][0]
+    scope = "${{ github.event_name == 'schedule' && 'full' || inputs.scope }}"
+    assert step["name"] == "Record acceptance scope: " + scope
+    assert step["env"]["ACCEPTANCE_SCOPE"] == scope
+    assert step["env"]["CANDIDATE_HEAD_SHA"] == "${{ github.sha }}"
+    assert "GITHUB_STEP_SUMMARY" in step["run"]
+    assert "continue-on-error" not in step and "if" not in step
+
+
+def test_manual_dispatch_materializes_same_head_ancestor_and_divergent_candidates(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    step = next(step for step in _workflow_data("ci.yml")["jobs"]["preflight"]["steps"]
+                if step.get("name") == "Materialize manual-dispatch candidate tree")
+    bash = str(Path("C:/Program Files/Git/bin/bash.exe")) if os.name == "nt" else shutil.which("bash")
+    assert bash, "bash is required to exercise the CI script"
+    for relation in ("same", "ancestor", "divergent", "conflict"):
+        repo = tmp_path / relation
+        repo.mkdir()
+
+        def git(*arguments):
+            return subprocess.run(["git", "-C", str(repo), *arguments], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        git("init", "-b", "base")
+        git("config", "user.name", "CI contract fixture")
+        git("config", "user.email", "ci-contract@example.invalid")
+        common = repo / "common"
+        common.write_text("original\n")
+        git("add", "common")
+        git("commit", "-m", "initial")
+        ancestor = git("rev-parse", "HEAD")
+        common.write_text("base\n")
+        git("commit", "-am", "policy base")
+        base = git("rev-parse", "HEAD")
+        candidate = base if relation == "same" else ancestor
+        if relation in ("divergent", "conflict"):
+            git("checkout", "-b", "candidate", ancestor)
+            path = common if relation == "conflict" else repo / "candidate-file"
+            path.write_text("candidate\n")
+            git("add", str(path))
+            git("commit", "-m", "candidate")
+            candidate = git("rev-parse", "HEAD")
+            git("checkout", "base")
+        git("remote", "add", "origin", str(repo))
+        report = tmp_path / (relation + "-summary")
+        env = {**os.environ, "POLICY_BASE_SHA": base, "CANDIDATE_HEAD_SHA": candidate,
+               "GITHUB_STEP_SUMMARY": report.as_posix()}
+        result = subprocess.run([bash, "-c", step["run"]], cwd=repo, env=env,
+                                capture_output=True, text=True)
+        assert (result.returncode == 0) == (relation != "conflict"), result.stdout + result.stderr
+        assert git("rev-parse", "HEAD") == base
+        if relation == "conflict":
+            assert not report.exists()
+        else:
+            assert f"candidate_head_sha={candidate}" in report.read_text()
+            if relation == "divergent":
+                assert git("rev-parse", "MERGE_HEAD") == candidate
+                assert (repo / "candidate-file").read_text() == "candidate\n"
+            else:
+                assert git("write-tree") == git("rev-parse", f"{base}^{{tree}}")
+                assert not git("status", "--porcelain", "--untracked-files=no")
+
+
+def test_d02_reuses_the_full_nvidia_lane_without_build_fanout() -> None:
+    jobs = _workflow_data("ci.yml")["jobs"]
+    owners = [name for name, job in jobs.items()
+              if "tests/test_raster_styles_gpu.py" in str(job.get("steps", []))]
+    assert owners == ["test-golden-images-nvidia"]
+    job = jobs[owners[0]]
+    assert job["needs"] == ["build-wheel-windows", "terrain-golden-paths"]
+    assert "inputs.scope == 'full'" in job["if"]
+    assert job["env"]["WGPU_BACKEND"] == "vulkan"
+    assert sum(step.get("uses") == "actions/download-artifact@v4"
+               and step.get("with", {}).get("name") == "wheels-windows"
+               for step in job["steps"]) == 1
+    full = next(step for step in _workflow_data("test-python-wheel.yml")["jobs"]["test"]["steps"]
+                if step.get("name") == "Run full default Python lane")
+    for option in ("--durations=30", "-rs", "--junitxml=python-full-junit.xml"):
+        assert option in full["run"].split()
+    assert "${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}" in full["run"]
+
+
+def test_python_wheel_checkout_proof_is_native_and_rejects_wrong_head(tmp_path) -> None:
+    import subprocess
+    import sys
+
+    steps = _workflow_data("test-python-wheel.yml")["jobs"]["test"]["steps"]
+    setup = next(step for step in steps if step.get("uses") == "actions/setup-python@v5")
+    proof = next(step for step in steps if step.get("name") == "Prove exact-head checkout")
+    assert proof["shell"] == "python"
+    assert steps.index(setup) < steps.index(proof)
+    assert proof["env"]["EXPECTED_HEAD"] == "${{ inputs.ref }}"
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    script = tmp_path / "checkout proof.py"
+    script.write_text(proof["run"], encoding="utf-8")
+    for expected, cwd, success in ((head, ROOT, True), ("0" * 40, ROOT, False), (head, tmp_path, False)):
+        result = subprocess.run(
+            [sys.executable, str(script)], cwd=cwd,
+            env={**os.environ, "EXPECTED_HEAD": expected, "GIT_CEILING_DIRECTORIES": str(tmp_path.parent)},
+            capture_output=True, text=True,
+        )
+        assert (result.returncode == 0) is success, result.stdout + result.stderr
+    # A Windows runner may resolve bash to WSL, which cannot open the native
+    # Actions script path. No unconditional setup step may depend on it.
+    for step in steps:
+        if step.get("shell") == "bash":
+            assert "runner.os == 'Linux'" in step.get("if", "")
+
+
+def test_python_wheel_job_excludes_user_site_from_child_processes(tmp_path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    job = _workflow_data("test-python-wheel.yml")["jobs"]["test"]
+    baseline = {**os.environ, "PYTHONUSERBASE": str(tmp_path / "user-base")}
+    baseline.pop("PYTHONNOUSERSITE", None)
+    baseline.pop("PYTHONPATH", None)
+    user_site = Path(subprocess.check_output(
+        [sys.executable, "-c", "import site; print(site.getusersitepackages())"],
+        env=baseline, cwd=tmp_path, text=True,
+    ).strip())
+    assert user_site.is_relative_to(tmp_path)
+    user_site.mkdir(parents=True)
+    (user_site / "forge3d_user_site_sentinel.py").write_text("", encoding="utf-8")
+    probe = (
+        "import importlib.util, json, site; "
+        "print(json.dumps([site.ENABLE_USER_SITE, "
+        "importlib.util.find_spec('forge3d_user_site_sentinel') is not None]))"
+    )
+    # The control proves the temporary user package is discoverable; the job's
+    # real environment must prevent discovery in each step and its children.
+    control = subprocess.check_output(
+        [sys.executable, "-c", probe], env=baseline, cwd=tmp_path, text=True,
+    )
+    assert json.loads(control) == [True, True]
+    for step in job["steps"]:
+        environment = {**baseline, **job.get("env", {}), **step.get("env", {})}
+        result = subprocess.check_output(
+            [sys.executable, "-c", probe], env=environment, cwd=tmp_path, text=True,
+        )
+        assert json.loads(result) == [False, False], step.get("name", step.get("uses"))
+
+
+def test_python_wheel_install_stops_before_dependencies_when_wheel_fails() -> None:
+    import subprocess
+    import sys
+    from unittest.mock import patch
+
+    steps = _workflow_data("test-python-wheel.yml")["jobs"]["test"]["steps"]
+    expected_dependencies = {
+        "Install wheel and compatibility dependencies": ["pytest", "numpy"],
+        "Install wheel and full-suite dependencies": ["pytest", "pyyaml", "numpy", "pillow", "mypy", "pyproj", "rasterio"],
+    }
+    for name, dependencies in expected_dependencies.items():
+        step = next(step for step in steps if step.get("name") == name)
+        assert step["shell"] == "python"
+        with patch("subprocess.check_call") as check_call:
+            exec(compile(step["run"], name, "exec"), {})
+            assert [call.args[0] for call in check_call.call_args_list] == [
+                [sys.executable, "scripts/install_compatible_wheel.py", "dist"],
+                [sys.executable, "-m", "pip", "install", *dependencies],
+            ]
+        for failing_call in (1, 2):
+            failure = subprocess.CalledProcessError(42, "installation")
+            with patch("subprocess.check_call", side_effect=[None] * (failing_call - 1) + [failure]) as check_call:
+                try:
+                    exec(compile(step["run"], name, "exec"), {})
+                except subprocess.CalledProcessError as exc:
+                    assert exc.returncode == 42
+                else:
+                    raise AssertionError("Installation failure must stop the workflow step")
+                assert check_call.call_count == failing_call

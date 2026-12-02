@@ -21,13 +21,19 @@ fn gpu_matches_cpu_for_square() {
             Some(adapter) => adapter,
             None => return,
         };
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
-            .unwrap();
+    let (device, queue) = match pollster::block_on(
+        adapter.request_device(&wgpu::DeviceDescriptor::default(), None),
+    ) {
+        Ok((d, q)) => (d, q),
+        Err(_) => {
+            eprintln!("Failed to create device, skipping test");
+            return;
+        }
+    };
 
     let gpu = GpuExtrusion::new(&device);
     let output = gpu
-        .extrude(&device, &queue, &[polygon.clone()], height)
+        .extrude(&device, &queue, std::slice::from_ref(&polygon), height)
         .expect("gpu extrusion failed");
 
     let vertex_count = output.vertex_count as usize;
@@ -55,7 +61,7 @@ fn gpu_matches_cpu_for_square() {
         index_sender.send(result).ok();
     });
 
-    device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&device);
     pollster::block_on(pos_receiver.receive()).unwrap().unwrap();
     pollster::block_on(norm_receiver.receive())
         .unwrap()

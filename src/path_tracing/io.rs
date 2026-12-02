@@ -6,6 +6,8 @@
 //! RELEVANT FILES: src/path_tracing/aov.rs, python/forge3d/path_tracing.py
 
 use crate::path_tracing::aov::AovKind;
+#[cfg(feature = "images")]
+use crate::util::exr_write;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -100,7 +102,10 @@ impl AovWriter {
     /// - HDR data (albedo, normal, depth, direct, indirect, emission) -> EXR
     /// - LDR data (visibility) -> PNG
     pub fn write_aov<P: AsRef<Path>>(aov_data: &AovData, path: P) -> Result<()> {
+        #[cfg(feature = "images")]
         let path = path.as_ref();
+        #[cfg(not(feature = "images"))]
+        let _ = path;
 
         match &aov_data.data {
             AovDataType::Float32(_) | AovDataType::Float32Single(_) => {
@@ -164,10 +169,26 @@ impl AovWriter {
     }
 
     #[cfg(feature = "images")]
-    fn write_exr(_aov_data: &AovData, _path: &Path) -> Result<()> {
-        // For now, provide a placeholder implementation
-        // In a full implementation, this would use the 'exr' crate to write float data
-        anyhow::bail!("EXR writing not yet implemented - would use 'exr' crate here");
+    fn write_exr(aov_data: &AovData, path: &Path) -> Result<()> {
+        match &aov_data.data {
+            AovDataType::Float32(data) => exr_write::write_exr_rgb_f32_from_rgba(
+                path,
+                aov_data.width,
+                aov_data.height,
+                data,
+                aov_data.kind.name(),
+            ),
+            AovDataType::Float32Single(data) => exr_write::write_exr_scalar_f32(
+                path,
+                aov_data.width,
+                aov_data.height,
+                data,
+                aov_data.kind.name(),
+            ),
+            AovDataType::Uint8Single(_) => {
+                anyhow::bail!("EXR writer does not support uint8 AOV data")
+            }
+        }
     }
 
     #[cfg(feature = "images")]
@@ -208,15 +229,7 @@ pub mod utils {
 
     /// Check if AOV should be written as EXR (HDR) or PNG (LDR)
     pub fn is_hdr_aov(kind: AovKind) -> bool {
-        match kind {
-            AovKind::Albedo
-            | AovKind::Normal
-            | AovKind::Depth
-            | AovKind::Direct
-            | AovKind::Indirect
-            | AovKind::Emission => true,
-            AovKind::Visibility => false,
-        }
+        kind != AovKind::Visibility
     }
 }
 
@@ -261,9 +274,13 @@ mod tests {
 
     #[test]
     fn test_hdr_classification() {
-        assert!(utils::is_hdr_aov(AovKind::Albedo));
-        assert!(utils::is_hdr_aov(AovKind::Normal));
-        assert!(utils::is_hdr_aov(AovKind::Depth));
-        assert!(!utils::is_hdr_aov(AovKind::Visibility));
+        assert_eq!(
+            AovKind::all()
+                .iter()
+                .copied()
+                .filter(|kind| !utils::is_hdr_aov(*kind))
+                .collect::<Vec<_>>(),
+            vec![AovKind::Visibility]
+        );
     }
 }

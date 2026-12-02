@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import forge3d as f3d
+from _terrain_runtime import terrain_rendering_available
 from forge3d.terrain_params import (
     ClampSettings,
     IblSettings,
@@ -24,11 +25,8 @@ from forge3d.terrain_params import (
 )
 
 
-if not f3d.has_gpu() or not all(
-    hasattr(f3d, name)
-    for name in ("TerrainRenderer", "TerrainRenderParams", "OverlayLayer", "MaterialSet", "IBL")
-):
-    pytest.skip("Terrain renderer scaffolding requires GPU-backed native module", allow_module_level=True)
+if not terrain_rendering_available():
+    pytest.skip("Terrain renderer scaffolding requires a terrain-capable hardware-backed forge3d runtime", allow_module_level=True)
 
 
 def _create_test_hdr(path: str, width: int = 8, height: int = 4) -> None:
@@ -231,3 +229,48 @@ def test_height_curve_lut_changes_output():
     b = frame_lut.to_numpy()
     # LUT should change geometry/normals enough to alter output
     assert np.any(a != b)
+
+
+def test_renderer_set_lights_survives_render_path_rebind():
+    session = f3d.Session(window=False)
+    renderer = f3d.TerrainRenderer(session)
+    material_set = f3d.MaterialSet.terrain_default()
+    cmap = f3d.Colormap1D.from_stops(
+        stops=[(0.0, "#000000"), (1.0, "#ffffff")],
+        domain=(0.0, 1.0),
+    )
+    overlay = f3d.OverlayLayer.from_colormap1d(cmap, strength=0.5)
+    config = _build_config(overlay)
+    config.light.intensity = 0.0
+    native_params = f3d.TerrainRenderParams(config)
+
+    heightmap = np.linspace(0.0, 1.0, 64 * 64, dtype=np.float32).reshape(64, 64)
+
+    with tempfile.NamedTemporaryFile(suffix=".hdr", delete=False) as tmp:
+        tmp.close()
+        _create_test_hdr(tmp.name)
+        ibl = f3d.IBL.from_hdr(tmp.name, intensity=1.0)
+    os.unlink(tmp.name)
+
+    renderer.set_lights(
+        [
+            {
+                "type": "point",
+                "position": [0.0, 0.0, 4.0],
+                "range": 12.0,
+                "intensity": 15.0,
+                "color": [1.0, 0.95, 0.9],
+            }
+        ]
+    )
+    _ = renderer.render_terrain_pbr_pom(
+        material_set=material_set,
+        env_maps=ibl,
+        params=native_params,
+        heightmap=heightmap,
+        target=None,
+    )
+
+    debug = renderer.light_debug_info()
+    assert "Count: 1 lights" in debug
+    assert "Light 0: Point" in debug

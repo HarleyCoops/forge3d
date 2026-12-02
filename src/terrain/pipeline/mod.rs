@@ -24,6 +24,7 @@ pub struct TerrainPipeline {
     pub sample_count: u32,
     pub depth_format: Option<TextureFormat>,
     pub normal_format: TextureFormat,
+    pub shader_label: &'static str,
 }
 
 impl TerrainPipeline {
@@ -43,7 +44,18 @@ impl TerrainPipeline {
             sample_count,
             depth_format,
             height_filterable,
+            true,
         )
+    }
+
+    /// TerrainSpike binds geometry, height, palette and tile resources.
+    pub(crate) fn create_spike(
+        device: &Device,
+        color: TextureFormat,
+        normal: TextureFormat,
+        filterable: bool,
+    ) -> Self {
+        creation::create_terrain_pipeline(device, color, normal, 1, None, filterable, false)
     }
 
     // ---------- Bind-group helpers (builders) ----------
@@ -59,7 +71,7 @@ impl TerrainPipeline {
         page_table: Option<&Buffer>,
         tile_slot_ubo: &Buffer,
         mosaic_params_ubo: &Buffer,
-    ) -> BindGroup {
+    ) -> crate::core::error::RenderResult<BindGroup> {
         bind_groups::make_bg_tile(
             self,
             device,
@@ -72,7 +84,17 @@ impl TerrainPipeline {
 
     /// Bind group for height texture/sampler
     pub fn make_bg_height(&self, device: &Device, view: &TextureView, samp: &Sampler) -> BindGroup {
-        bind_groups::make_bg_height(self, device, view, samp)
+        self.make_bg_height_covered(device, view, samp, view)
+    }
+
+    pub(crate) fn make_bg_height_covered(
+        &self,
+        device: &Device,
+        view: &TextureView,
+        samp: &Sampler,
+        coverage: &TextureView,
+    ) -> BindGroup {
+        bind_groups::make_bg_height(self, device, view, samp, coverage)
     }
 
     pub fn make_bg_lut(&self, device: &Device, view: &TextureView, samp: &Sampler) -> BindGroup {

@@ -1,12 +1,10 @@
 // src/render/instancing.rs
 // Minimal CPU instancing utility: duplicates a base mesh for each transform.
 // This serves as a portable fallback in environments where GPU instancing may not be available.
-#![allow(dead_code)]
-
-use glam::{Mat3, Mat4, Vec3};
-
 #[cfg(feature = "extension-module")]
 use crate::geometry::MeshBuffers;
+#[cfg(feature = "extension-module")]
+use glam::{Mat3, Mat4, Vec3};
 
 #[cfg(all(feature = "extension-module", feature = "enable-gpu-instancing"))]
 use numpy::{PyArray1, PyArrayMethods};
@@ -15,11 +13,13 @@ use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 #[cfg(feature = "extension-module")]
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
+#[cfg(feature = "extension-module")]
 fn apply_transform_position(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
     let v = m.transform_point3(Vec3::new(p[0], p[1], p[2]));
     [v.x, v.y, v.z]
 }
 
+#[cfg(feature = "extension-module")]
 fn apply_transform_normal(m: &Mat3, n: [f32; 3]) -> [f32; 3] {
     let v = (*m * Vec3::new(n[0], n[1], n[2])).normalize_or_zero();
     [v.x, v.y, v.z]
@@ -122,13 +122,20 @@ pub fn geometry_instance_mesh_gpu_py(
 /// Render an instanced mesh to RGBA8 using GPU instancing (feature-gated).
 #[cfg(all(feature = "extension-module", feature = "enable-gpu-instancing"))]
 #[pyfunction]
+#[pyo3(signature = (width, height, mesh, transforms, certificate=None, cache=None, pbr=None))]
 pub fn geometry_instance_mesh_gpu_render_py(
     py: Python<'_>,
     width: u32,
     height: u32,
     mesh: &Bound<'_, PyDict>,
     transforms: PyReadonlyArray2<'_, f32>, // (N,16) row-major
+    certificate: Option<Bound<'_, PyAny>>,
+    cache: Option<Bound<'_, PyAny>>,
+    pbr: Option<Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    let _ = cache;
+    let certificate_capture =
+        crate::core::certificate::begin_render_capture("geometry_instance_mesh_gpu_render_py");
     if width == 0 || height == 0 {
         return Err(PyValueError::new_err("image dimensions must be positive"));
     }
@@ -143,6 +150,23 @@ pub fn geometry_instance_mesh_gpu_render_py(
     let vcount = base.positions.len();
     if vcount == 0 || base.indices.is_empty() {
         return Err(PyValueError::new_err("base mesh is empty"));
+    }
+    if pbr.is_some()
+        && (base.normals.len() != vcount
+            || !base
+                .positions
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+            || base.normals.iter().any(|normal| {
+                let length = glam::Vec3::from(*normal).length_squared();
+                !length.is_finite() || length <= 0.0
+            })
+            || base.indices.iter().any(|index| *index as usize >= vcount))
+    {
+        return Err(PyValueError::new_err(
+            "PBR meshes require finite positions, nonzero normals and valid indices",
+        ));
     }
     // Build PN vertices (default normal if missing)
     #[cfg(feature = "enable-gpu-instancing")]
@@ -160,7 +184,7 @@ pub fn geometry_instance_mesh_gpu_render_py(
     let indices: Vec<u32> = base.indices.clone();
 
     // GPU context
-    let g = crate::core::gpu::ctx();
+    let g = crate::core::gpu::try_ctx()?;
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let depth_format = Some(wgpu::TextureFormat::Depth32Float);
 
@@ -170,8 +194,11 @@ pub fn geometry_instance_mesh_gpu_render_py(
         &g.device,
         color_format,
         depth_format,
-    );
-    renderer.set_mesh(&g.device, &g.queue, &vertices, &indices);
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    renderer
+        .set_mesh(&g.device, &g.queue, &vertices, &indices)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     // Camera
     let view = glam::Mat4::look_at_rh(
@@ -189,6 +216,51 @@ pub fn geometry_instance_mesh_gpu_render_py(
     renderer.set_color([0.85, 0.85, 0.9, 1.0]);
     renderer.set_light([0.3, 0.7, 0.2], 1.2);
 
+    if let Some(options) = pbr {
+        #[cfg(all(feature = "enable-pbr", feature = "enable-tbn"))]
+        {
+            let mut material = crate::core::material::PbrMaterial {
+                base_color: [0.85, 0.85, 0.9, 1.0],
+                ..Default::default()
+            };
+            let mut environment = [0.03; 3];
+            let mut sun_color = [1.0; 3];
+            for (key, value) in options.iter() {
+                match key.extract::<String>()?.as_str() {
+                    "base_color" => material.base_color = value.extract()?,
+                    "roughness" => material.roughness = value.extract()?,
+                    "metallic" => material.metallic = value.extract()?,
+                    "environment" => environment = value.extract()?,
+                    "sun_color" => sun_color = value.extract()?,
+                    key => {
+                        return Err(PyValueError::new_err(format!(
+                            "unknown PBR mesh setting: {key}"
+                        )))
+                    }
+                }
+            }
+            for row in transforms.as_array().rows() {
+                let values: [f32; 16] = row.to_vec().try_into().unwrap();
+                let matrix = glam::Mat4::from_cols_array(&values).transpose();
+                if !matrix.is_finite() || !matrix.inverse().is_finite() {
+                    return Err(PyValueError::new_err(
+                        "PBR instance transforms must be finite and invertible",
+                    ));
+                }
+            }
+            renderer
+                .enable_pbr(&g.device, &g.queue, material, environment, sun_color)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        }
+        #[cfg(not(all(feature = "enable-pbr", feature = "enable-tbn")))]
+        {
+            let _ = options;
+            return Err(PyValueError::new_err(
+                "PBR mesh rendering requires enable-pbr and enable-tbn",
+            ));
+        }
+    }
+
     // Upload transforms (row-major)
     let arr = transforms.as_array();
     let n = arr.shape()[0];
@@ -200,40 +272,48 @@ pub fn geometry_instance_mesh_gpu_render_py(
             r[14], r[15],
         ]);
     }
-    renderer.upload_instances_from_rowmajor(&g.device, &g.queue, &rows);
+    renderer
+        .upload_instances_from_rowmajor(&g.device, &g.queue, &rows)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     // Offscreen targets
-    let color = g.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("instanced_color"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
+    let color = crate::core::resource_tracker::tracked_create_texture(
+        &g.device,
+        &wgpu::TextureDescriptor {
+            label: Some("instanced_color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: color_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
+    )?;
     let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
-    let depth = g.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("instanced_depth"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
+    let depth = crate::core::resource_tracker::tracked_create_texture(
+        &g.device,
+        &wgpu::TextureDescriptor {
+            label: Some("instanced_depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
+    )?;
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
 
     // Encode render pass
@@ -242,6 +322,10 @@ pub fn geometry_instance_mesh_gpu_render_py(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("instanced_encoder"),
         });
+    // CENSOR F-04: live per-pass timing for the certificate; falls back to a
+    // 0.0 pass record when TIMESTAMP_QUERY is not granted.
+    let mut timing = crate::core::gpu_timing::OneShotTiming::for_current_device();
+    let timing_scope = timing.begin(&mut encoder, "geometry.instanced_mesh");
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("instanced_pass"),
@@ -266,17 +350,21 @@ pub fn geometry_instance_mesh_gpu_render_py(
         });
         renderer.render(&mut pass, &g.queue, n as u32);
     }
+    timing.end(&mut encoder, timing_scope, 1);
 
     // Readback
     let row_bytes = (width * 4) as u32;
     let padded_bpr = crate::core::gpu::align_copy_bpr(row_bytes);
     let output_size = (padded_bpr * height) as u64;
-    let readback = g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("instanced_readback"),
-        size: output_size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let readback = crate::core::resource_tracker::tracked_create_buffer(
+        &g.device,
+        &wgpu::BufferDescriptor {
+            label: Some("instanced_readback"),
+            size: output_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+    )?;
     encoder.copy_texture_to_buffer(
         wgpu::ImageCopyTexture {
             texture: &color,
@@ -298,16 +386,17 @@ pub fn geometry_instance_mesh_gpu_render_py(
             depth_or_array_layers: 1,
         },
     );
-    g.queue.submit(Some(encoder.finish()));
+
+    timing.submit(&g.queue, encoder);
 
     // Map and pack rows without padding
-    g.device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&g.device);
     let slice = readback.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    g.device.poll(wgpu::Maintain::Wait);
+    crate::core::gpu::wait_for_device_idle(&g.device);
     rx.recv()
         .unwrap()
         .map_err(|e| PyValueError::new_err(format!("Failed to map readback buffer: {:?}", e)))?;
@@ -327,5 +416,10 @@ pub fn geometry_instance_mesh_gpu_render_py(
     // Return numpy array (H,W,4)
     let arr1 = PyArray1::<u8>::from_vec_bound(py, rgba);
     let out = arr1.reshape([height as usize, width as usize, 4])?;
+    if !timing.record_into_certificate() {
+        crate::core::certificate::record_pass("geometry.instanced_mesh", 0.0, 1);
+    }
+    certificate_capture.finish();
+    crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(out.into_py(py))
 }

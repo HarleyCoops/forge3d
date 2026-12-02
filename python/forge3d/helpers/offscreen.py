@@ -7,15 +7,29 @@
 from __future__ import annotations
 
 from typing import Any, Mapping, Optional
-import io
+import sys
 import numpy as np
 
+from .._canonical_json import canonical_json_bytes
+from .._png import encode_png as _encode_png
+from .._png import save_png as _save_png
 from ..path_tracing import render_rgba as _fallback_render_rgba
 
-try:
-    from .. import _forge3d as _native  # type: ignore[attr-defined]
-except Exception:
-    _native = None  # type: ignore
+from .._native import get_native_symbol
+
+# Keep recognizing existing objects if refresh changes the Scene class.
+_ImportedNativeScene = get_native_symbol("Scene")
+# Preserve the historical importable name without changing live dispatch.
+_NativeScene = _ImportedNativeScene
+
+
+def _is_native_scene(obj: Any) -> bool:
+    """Return True if *obj* is a native (Rust/PyO3) Scene instance."""
+    native_scene = get_native_symbol("Scene")
+    return (
+        (native_scene is not None and isinstance(obj, native_scene))
+        or (_ImportedNativeScene is not None and isinstance(obj, _ImportedNativeScene))
+    )
 
 
 def render_offscreen_rgba(
@@ -27,76 +41,118 @@ def render_offscreen_rgba(
     seed: int = 1,
     frames: int = 1,
     denoiser: str = "off",
+    certificate: bool | str = False,
+    cache: str | None = None,
 ) -> np.ndarray:
     """Render an RGBA image offscreen and return a numpy array.
 
-    Uses the native module when available; otherwise falls back to the
-    deterministic CPU path tracer for tests and notebooks.
+    When *scene* is a native ``Scene`` instance, delegates to
+    ``scene.render_rgba()`` (GPU path).  The native Scene owns its
+    framebuffer dimensions, so *width*/*height* are only used by the
+    CPU fallback path.  A warning is emitted if the caller supplies
+    explicit dimensions that will be ignored on the native path.
+
+    Otherwise, falls back to the deterministic CPU path tracer
+    (``forge3d.path_tracing.render_rgba``).
     """
-    w = int(width); h = int(height)
+    w = int(width)
+    h = int(height)
     if w <= 0 or h <= 0:
         raise ValueError("width and height must be positive")
 
-    # Prefer native path if present (headless offscreen), else Python fallback
-    if _native is not None and hasattr(_native, "render_rgba"):
+    # --- Native path: Scene.render_rgba() is an instance method. ---
+    if _is_native_scene(scene):
+        from .._cache_policy import report_cache_bypass
+        report_cache_bypass(cache, "helpers.offscreen.render_offscreen_rgba")
         try:
-            return _native.render_rgba(w, h, scene=scene, camera=camera, seed=int(seed), frames=int(frames), denoiser=str(denoiser))
-        except Exception:
-            # Fall back silently to Python path
-            pass
+            return scene.render_rgba(certificate=certificate, cache=None)
+        except (RuntimeError, OSError) as exc:
+            print(
+                f"[forge3d] native render_rgba failed, using CPU fallback: {exc}",
+                file=sys.stderr,
+            )
 
-    return _fallback_render_rgba(w, h, scene=scene, camera=camera, seed=int(seed), frames=int(frames), denoiser=str(denoiser))
+    def render_cpu() -> np.ndarray:
+        return _fallback_render_rgba(
+            w,
+            h,
+            scene=scene,
+            camera=camera,
+            seed=int(seed),
+            frames=int(frames),
+            denoiser=str(denoiser),
+            certificate=certificate,
+        )
+
+    if cache is None or certificate or (scene is not None and not isinstance(scene, Mapping)):
+        return render_cpu()
+
+    from ..anamnesis import render_sequence
+
+    recipe = {
+        "terrain": {},
+        "camera": dict(camera or {}),
+        "scene": dict(scene) if isinstance(scene, Mapping) else None,
+        "anamnesis_state": {"seed": int(seed), "backend": "reference-cpu"},
+        "output": {
+            "width": w,
+            "height": h,
+            "frames": int(frames),
+            "denoiser": str(denoiser),
+            "dtype": "uint8",
+        },
+    }
+    result = render_sequence(
+        recipe,
+        frames=[0],
+        cache=cache,
+        render_frame=lambda _recipe, _frame: np.ascontiguousarray(render_cpu(), dtype=np.uint8).tobytes(),
+        render_frame_fingerprint=b"forge3d.path_tracing.render_rgba/v1",
+        render_frame_context=canonical_json_bytes(
+            recipe, error_context="offscreen ANAMNESIS callback context"
+        ),
+        capabilities={},
+    )
+    return np.frombuffer(result.frame_blobs[0], dtype=np.uint8).reshape(h, w, 4).copy()
 
 
-def save_png_deterministic(path: str | bytes | "os.PathLike[str]", rgba: np.ndarray) -> None:
+def _png_array_for_bit_depth(rgba: np.ndarray, bit_depth: int) -> np.ndarray:
+    if bit_depth not in {8, 16}:
+        raise ValueError("bit_depth must be 8 or 16")
+    data = rgba
+    if bit_depth == 8:
+        if data.dtype == np.uint8:
+            return data
+        if data.dtype in (np.float32, np.float64):
+            return (np.clip(data, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        if data.dtype == np.uint16:
+            return ((data.astype(np.uint32) * 255 + 32767) // 65535).astype(np.uint8)
+        return data.astype(np.uint8)
+    if data.dtype == np.uint16:
+        return data
+    if data.dtype == np.uint8:
+        return (data.astype(np.uint16) * 257).astype(np.uint16)
+    if data.dtype in (np.float32, np.float64):
+        return (np.clip(data, 0.0, 1.0) * 65535.0 + 0.5).astype(np.uint16)
+    return data.astype(np.uint16)
+
+
+def save_png_deterministic(path: str | bytes | "os.PathLike[str]", rgba: np.ndarray, *, bit_depth: int = 8) -> None:
     """Save RGBA as PNG with deterministic bytes for hashing.
 
     Ensures stable PNG output by using fixed parameters and avoiding metadata.
     """
-    try:
-        from PIL import Image
-    except Exception as exc:  # pragma: no cover - optional dependency
-        raise ImportError("Pillow is required for save_png_deterministic()") from exc
-
     if not isinstance(rgba, np.ndarray) or rgba.ndim != 3 or rgba.shape[2] not in (3, 4):
         raise ValueError("rgba must be numpy array with shape (H,W,3|4)")
 
-    data = rgba
-    if data.dtype == np.uint8:
-        arr = data
-    elif data.dtype in (np.float32, np.float64):
-        arr = (np.clip(data, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
-    else:
-        arr = data.astype(np.uint8)
-
-    mode = "RGBA" if arr.shape[2] == 4 else "RGB"
-    img = Image.fromarray(arr, mode=mode)
-
-    # Write without optimization or ancillary chunks; PIL by default writes deterministic PNG
-    # given identical bytes and parameters. Explicitly pass a fixed compress_level for stability.
-    img.save(path, format="PNG", optimize=False, compress_level=6)
+    arr = _png_array_for_bit_depth(rgba, int(bit_depth))
+    _save_png(path, arr, compress_level=6)
 
 
-def rgba_to_png_bytes(rgba: np.ndarray) -> bytes:
+def rgba_to_png_bytes(rgba: np.ndarray, *, bit_depth: int = 8) -> bytes:
     """Convert RGBA array to PNG bytes deterministically."""
-    try:
-        from PIL import Image
-    except Exception as exc:  # pragma: no cover - optional dependency
-        raise ImportError("Pillow is required for rgba_to_png_bytes()") from exc
-
-    data = rgba
-    if data.dtype == np.uint8:
-        arr = data
-    elif data.dtype in (np.float32, np.float64):
-        arr = (np.clip(data, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
-    else:
-        arr = data.astype(np.uint8)
-
-    mode = "RGBA" if arr.shape[2] == 4 else "RGB"
-    img = Image.fromarray(arr, mode=mode)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=False, compress_level=6)
-    return buf.getvalue()
+    arr = _png_array_for_bit_depth(rgba, int(bit_depth))
+    return _encode_png(arr, compress_level=6)
 
 
 def save_png_with_exif(path: str | bytes | "os.PathLike[str]", rgba: np.ndarray, metadata: Optional[Mapping[str, Any]] = None) -> None:

@@ -3,7 +3,7 @@
 // Exists to expose a simple GPU session object to Python callers
 // RELEVANT FILES: src/gpu.rs, python/forge3d/__init__.py, tests/test_session.py, python/forge3d/terrain_params.py
 #[cfg(feature = "extension-module")]
-use pyo3::exceptions::PyNotImplementedError;
+use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError};
 #[cfg(feature = "extension-module")]
 use pyo3::prelude::*;
 #[cfg(feature = "extension-module")]
@@ -13,15 +13,7 @@ use std::sync::Arc;
 #[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "Session")]
 pub struct Session {
-    #[allow(dead_code)]
-    pub(crate) device: Arc<wgpu::Device>,
-    #[allow(dead_code)]
-    pub(crate) queue: Arc<wgpu::Queue>,
-    pub(crate) adapter: Arc<wgpu::Adapter>,
-    #[allow(dead_code)]
-    pub(crate) instance: Arc<wgpu::Instance>,
-    #[allow(dead_code)]
-    pub(crate) surface: Option<Arc<wgpu::Surface<'static>>>,
+    pub(crate) context: Arc<super::gpu::GpuGeneration>,
     window: bool,
 }
 
@@ -36,34 +28,47 @@ impl Session {
     #[new]
     #[pyo3(signature = (window=false, backend=None))]
     pub fn new(window: bool, backend: Option<&str>) -> PyResult<Self> {
-        let ctx = super::gpu::ctx();
-
         if window {
             return Err(PyNotImplementedError::new_err(
                 "Windowed sessions not yet supported. Use window=False for offscreen rendering.",
             ));
         }
 
+        // An explicit request can establish the backend at initialization or
+        // redirect recovery when the caller opts in after a loss.
         if let Some(name) = backend {
-            log::warn!(
-                "Backend selection ({}) not yet implemented; using global context backend",
-                name
-            );
+            let requested = name.to_ascii_lowercase();
+            match super::gpu::current_generation() {
+                Some(context) => {
+                    let active = format!("{:?}", context.adapter.get_info().backend).to_lowercase();
+                    if active != requested {
+                        if context.loss().is_none() {
+                            return Err(PyRuntimeError::new_err(format!(
+                                "Session(backend='{name}') conflicts with the already-initialized \
+                                 '{active}' GPU context. Set WGPU_BACKENDS before first use instead."
+                            )));
+                        }
+                        if !super::gpu::allow_recovery_adapter_change() {
+                            return Err(super::error::RenderError::device_coded(
+                                "device_recovery_adapter_changed",
+                                format!("lost generation {} used {active}; requested {requested}", context.number),
+                            ).into());
+                        }
+                        std::env::set_var("WGPU_BACKENDS", &requested);
+                    }
+                }
+                None => std::env::set_var("WGPU_BACKENDS", &requested),
+            }
         }
 
-        Ok(Self {
-            device: Arc::clone(&ctx.device),
-            queue: Arc::clone(&ctx.queue),
-            adapter: Arc::clone(&ctx.adapter),
-            instance: Arc::clone(&ctx.instance),
-            surface: None,
-            window,
-        })
+        let context = super::gpu::try_ctx_generation()?;
+
+        Ok(Self { context, window })
     }
 
     /// Get session information string.
     pub fn info(&self) -> PyResult<String> {
-        let adapter_info = self.adapter.get_info();
+        let adapter_info = self.context.adapter.get_info();
         Ok(format!(
             "Session(backend={:?}, device='{}', type={:?}, window={})",
             adapter_info.backend, adapter_info.name, adapter_info.device_type, self.window
@@ -73,19 +78,19 @@ impl Session {
     /// Get adapter name.
     #[getter]
     pub fn adapter_name(&self) -> PyResult<String> {
-        Ok(self.adapter.get_info().name.clone())
+        Ok(self.context.adapter.get_info().name)
     }
 
     /// Get backend name.
     #[getter]
     pub fn backend(&self) -> PyResult<String> {
-        Ok(format!("{:?}", self.adapter.get_info().backend))
+        Ok(format!("{:?}", self.context.adapter.get_info().backend))
     }
 
     /// Get device type.
     #[getter]
     pub fn device_type(&self) -> PyResult<String> {
-        Ok(format!("{:?}", self.adapter.get_info().device_type))
+        Ok(format!("{:?}", self.context.adapter.get_info().device_type))
     }
 
     /// Python repr for debugging.

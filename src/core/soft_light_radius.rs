@@ -1,8 +1,9 @@
 // B12: Soft Light Radius (Raster) - Core Rust implementation
 // Provides soft light radius control with configurable falloff for raster lighting
 
+use crate::core::error::RenderResult;
+use crate::core::resource_tracker::{tracked_create_buffer_init, TrackedBuffer};
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 
 /// Light falloff modes for soft radius control
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,23 +159,20 @@ impl SoftLightPreset {
 /// Core renderer for soft light radius effects
 pub struct SoftLightRadiusRenderer {
     pipeline: wgpu::RenderPipeline,
-    _multiple_lights_pipeline: wgpu::RenderPipeline,
-    soft_shadows_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    uniforms_buffer: wgpu::Buffer,
+    uniforms_buffer: TrackedBuffer,
     bind_group: Option<wgpu::BindGroup>,
     uniforms: SoftLightRadiusUniforms,
 }
 
 impl SoftLightRadiusRenderer {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device) -> RenderResult<Self> {
         // Load shader
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("soft_light_radius_shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../shaders/soft_light_radius.wgsl").into(),
-            ),
-        });
+        let shader = crate::core::shader_registry::create_labeled_shader_module(
+            device,
+            "soft_light_radius_shader",
+            include_str!("../shaders/soft_light_radius.wgsl"),
+        );
 
         // Create bind group layout
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -217,52 +215,10 @@ impl SoftLightRadiusRenderer {
         });
 
         // Create render pipeline for single light
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("soft_light_radius_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_main",
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_main",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        });
-
-        // Create pipeline for multiple lights
-        let multiple_lights_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("soft_light_radius_multiple_pipeline"),
+        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("soft_light_radius_pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
@@ -271,7 +227,7 @@ impl SoftLightRadiusRenderer {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs_multiple_lights",
+                    entry_point: "fs_main",
                     targets: &[Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rgba8UnormSrgb,
                         blend: Some(wgpu::BlendState {
@@ -301,69 +257,27 @@ impl SoftLightRadiusRenderer {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
-            });
-
-        // Create pipeline for soft shadows
-        let soft_shadows_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("soft_light_radius_shadows_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_soft_shadows",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            });
+            },
+        );
 
         // Create uniforms buffer
         let uniforms = SoftLightRadiusUniforms::default();
-        let uniforms_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("soft_light_radius_uniforms"),
-            contents: bytemuck::cast_slice(&[uniforms]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let uniforms_buffer = tracked_create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("soft_light_radius_uniforms"),
+                contents: bytemuck::cast_slice(&[uniforms]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        )?;
 
-        Self {
+        Ok(Self {
             pipeline,
-            _multiple_lights_pipeline: multiple_lights_pipeline,
-            soft_shadows_pipeline,
             bind_group_layout,
             uniforms_buffer,
             bind_group: None,
             uniforms,
-        }
+        })
     }
 
     /// Set light position
@@ -459,14 +373,9 @@ impl SoftLightRadiusRenderer {
 
     /// Render soft light radius effect
     pub fn render<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>, use_soft_shadows: bool) {
+        let _ = use_soft_shadows;
         if let Some(bind_group) = &self.bind_group {
-            let pipeline = if use_soft_shadows {
-                &self.soft_shadows_pipeline
-            } else {
-                &self.pipeline
-            };
-
-            render_pass.set_pipeline(pipeline);
+            render_pass.set_pipeline(&self.pipeline);
             render_pass.set_bind_group(0, bind_group, &[]);
             render_pass.draw(0..3, 0..1); // Full-screen triangle
         }

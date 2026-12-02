@@ -1,3 +1,22 @@
+# AI files
+.claude
+!.claude/
+.claude/*
+!.claude/rules/
+.claude/rules/*
+!.claude/rules/rust-core.md
+!.claude/rules/build-and-ci.md
+docs/prompt.md
+CLAUDE.md
+AGENTS.md
+
+# Git worktrees
+.worktrees/
+
+# License signing keys (NEVER commit private keys)
+forge3d_license.key
+*.key
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -25,6 +44,7 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
+.agent
 
 # PyInstaller
 #  Usually these files are written by a python script from a template
@@ -55,6 +75,39 @@ out/
 diag_out/
 cover/
 tmp/
+.worktrees/
+.codex/
+codex-review/
+codex-gis-g002*-review.zip
+g-002*-review-*.zip
+logs/*-audit.json
+logs/mcp-puppeteer-*.log.gz
+specs/
+!specs/
+specs/*
+!specs/001-diagnostics-support-matrices/
+specs/001-diagnostics-support-matrices/*
+!specs/001-diagnostics-support-matrices/tasks.md
+output/
+logs/
+tests/artifacts/
+orbis-artifacts-*/
+wheel-extract-*/
+docs/*audit*.md
+docs/*prompt*.md
+docs/**/*audit*.md
+docs/**/*prompt*.md
+*.pdb
+
+# Generated agent docs and review packs
+docs/audits/*
+!docs/audits/fable5-moonshots/
+docs/audits/fable5-moonshots/*
+!docs/audits/fable5-moonshots/14-censor-implementation-audit.md
+docs/prompts/
+docs/perf/
+docs/fable-prompt-library.md
+docs/superpowers/plans/2026-07-*.md
 
 # Translations
 *.mo
@@ -230,6 +283,53 @@ __pycache__/
 *.bmp
 *.exr
 *.hdr
+
+# Whitelist doc/gallery images that must be in the repo
+!docs/assets/highres.png
+!docs/assets/splat-fused-map.webp
+!tests/golden/
+!tests/golden/terrain/
+!tests/golden/terrain/*.png
+!tests/golden/helios/
+!tests/golden/helios/*.png
+!tests/golden/viewshed/
+!tests/golden/viewshed/*.png
+!tests/golden/viewshed/PROVENANCE.md
+!tests/golden/recipes/
+!tests/golden/recipes/*.png
+!tests/golden/presets/
+!tests/golden/presets/*.png
+!tests/golden/atmosphere/
+!tests/golden/atmosphere/*.png
+!tests/golden/splat_fusion/
+!tests/golden/splat_fusion/*.png
+!python/forge3d/data/fonts/
+!python/forge3d/data/fonts/*.png
+!docs/gallery/images/*.png
+!docs/gallery/images/*.jpg
+!docs/gallery/thumbs/*.png
+!docs/gallery/thumbs/*.jpg
+!docs/tutorials/images/*.png
+!docs/tutorials/images/*.jpg
+tests/golden/adjudication/
+!tests/golden/adjudication/
+tests/golden/adjudication/*
+!tests/golden/adjudication/pt_reference.png
+!tests/golden/adjudication/raster_reference.png
+tests/golden/hybrid_terrain/
+!tests/golden/hybrid_terrain/
+tests/golden/hybrid_terrain/*
+!tests/golden/hybrid_terrain/mini_dem_reference.png
+!tests/fixtures/provenance/*.png
+tests/golden/labels/*.png
+tests/golden/labels/*.jpg
+tests/golden/labels/*.jpeg
+tests/golden/labels/*.webp
+tests/goldens/*
+!tests/goldens/determinism/
+tests/goldens/determinism/*
+!tests/goldens/determinism/*.sha256
+!tests/goldens/determinism/autochiron_viewer_v1.png
 /out/
 /diag_out/
 /artifacts/
@@ -241,6 +341,8 @@ test_output.json
 # Rust/Cargo specific
 Cargo.lock  # Keep for applications, ignore for libraries - this is an app so keep it
 .cargo/
+!.cargo/
+!.cargo/config.toml
 
 # maturin build artifacts
 *.whl
@@ -266,6 +368,7 @@ diag_out/
 temp/
 *.tmp
 *.temp
+.codex_tmp/
 
 # Profiling and performance data
 *.prof
@@ -296,8 +399,67 @@ diag_out/
 out/
 reports/
 examples/output/
+examples/*
+examples/.cache/
+examples/out/
+examples/output/
+examples/**/*.py
+!examples/dixie_observation_map.py
+!examples/dixie_observation_qgis.py
+!examples/c06_population_publication.py
+!examples/c02_amsterdam_value_faithful.py
+!examples/moon_south_pole.py
+!examples/orbis_swiss_alps_descent.py
+!examples/mapscene_thematic_rasters.py
+!examples/mapscene_water_clouds.py
+!examples/vector_line_drape.py
+!examples/terrain_material_recipe.py
+!examples/terrain_water_optics.py
+!examples/prepare_scene.py
+!examples/c03_semantic_scale.py
+!examples/c05_sources.py
+!examples/c05_real_data.py
+!examples/c05_render.py
+!examples/c05_qgis.py
+!examples/c05_qgis_3d.py
+!examples/c05_report.py
+!examples/measured_sections/
+!examples/measured_sections/*.py
+!examples/measured_sections/*.json
+!examples/_chronos_video.py
+!examples/c07_grindelwald_eiger.py
+!examples/c07_swiss_sources.py
+!examples/test_c07_swiss_sources.py
+!examples/c07_unreal/
+examples/c07_unreal/*
+!examples/c07_unreal/*.py
+!examples/c07_unreal/README.md
+!examples/splat_fused_map.py
+!examples/autochiron_reveal_orbit.py
+!examples/autochiron_render_golden.py
+tests/test_*example*.py
+tests/test_*examples*.py
+!tests/test_splat_fused_map_example.py
+.superpowers/
+scripts/*
+!scripts/aether_acceptance_evidence.py
+!scripts/summarize_m06_evidence.py
+!scripts/check_anamnesis_portability.py
+!scripts/run_dupla_proof.py
+!scripts/tessella_evidence_report.py
+!scripts/tessella_evidence_contract.py
+!scripts/tessella_evidence_provenance.py
+!scripts/tessella_evidence_thresholds.py
+!scripts/substratia_evidence_report.py
+!scripts/write_orbis_evidence.py
+!scripts/helios_evidence_report.py
+!scripts/run_nvidia_visual_acceptance.py
+!scripts/run_nvidia_determinism_acceptance.py
+!scripts/run_browser_probe.py
+!scripts/windows_native_diagnosis.py
 
 # forge3d outputs (A13) 
+/.repair-evidence/
 out/
 diag_out/
 
@@ -308,3 +470,25 @@ diag_out/
 # R9 audit: ensure docs and pytest artifacts ignored
 docs/_build/
 .pytest_cache/
+.pytest-temp-root/
+.pytest-tmp/
+
+# Large data files
+landuse/landuse/glad_cropland_2019.tif
+
+# OBLIQUA proof fixtures, examples, and compatibility reference
+!examples/obliqua_analytic_camera_fixture.py
+!examples/obliqua_se_europe_fixture.py
+!examples/southeast_europe_population_pt_native.py
+!examples/swiss_landcover_pt_oblique.py
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/map-maker/
+.claude/skills/map-maker/*
+!.claude/skills/map-maker/references/
+.claude/skills/map-maker/references/*
+!.claude/skills/map-maker/references/recipes.md
+
+# Understand-Anything knowledge graph (generated, ~1.4 MB, not source)
+.ua/
+!scripts/nephele_acceptance.py

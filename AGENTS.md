@@ -1,225 +1,173 @@
-# forge3d – Agent Orientation Guide
+# Agent Reflections
 
-Welcome to the **forge3d** repository! This guide equips AI coding agents with a concise, code-grounded overview of the project so they can navigate, modify and debug the codebase effectively without breaking tests or violating architectural assumptions. It consolidates the essential content of the original guide, removes duplication and reorganises the material for clarity, while preserving all key rules and principles.
+## P0.2: Wrapper/Native Callsite Mismatch (2026-02-19)
 
-## 1. Project orientation and constraints
+- When probing for native API methods, always verify whether a function is a **module-level free function** or an **instance method on a class**. The old `offscreen.py` checked `hasattr(_native, "render_rgba")` but `render_rgba` is a method on `Scene` instances, not a module-level export. This pattern of dead probes can persist silently for a long time because the fallback path works.
+- The PyO3 `#[pyo3(text_signature = "($self)")]` annotation on `Scene.render_rgba` confirms it takes no positional arguments beyond `self` -- width and height are baked in at `Scene` construction time. Always read the Rust signature before wiring up Python calls.
+- When removing dead code that probed nonexistent module-level functions, also clean up imports that become unused (e.g., `_forge3d`, `warnings` in `viewer.py`).
+- Contract tests that assert "function X does NOT exist at module level" are valuable for documenting architectural decisions and preventing future developers from re-introducing the same mistake.
 
-`forge3d` implements a cross-platform rendering engine in Rust with a Python facade. To succeed as a contributor you must internalise the following constraints:
+## P0.3: Register Orphaned PyO3 Classes (2026-02-19)
 
-* **Layering:** The Rust crate under `src/` contains the core rendering engine and performance-critical code. The Python package under `python/forge3d/` is a thin, high-level wrapper. Maintain this layering: core logic and GPU interaction belong in Rust; Python coordinates and tests it. Tests are written in Python, never in Rust.
-* **Platforms and build system:** The project supports `win_amd64`, `linux_x86_64` and `macos_universal2`. Builds use CMake ≥ 3.24, Cargo/Rustc, PyO3 and VMA (Vulkan Memory Allocator). Respect the GPU budget (≤ 512 MiB host-visible heap) and design for Vulkan ≥ 1.2 and WebGPU/WGSL. Use RAII to manage resources; avoid leaks and fragmentation.
-* **Tests and documentation:** Behavior is defined by the Python tests in `tests/` and the Sphinx documentation in `docs/`. When changing semantics or signatures, update tests and docs accordingly. Never break existing tests; new features must be covered by tests.
-* **Feature flags and QA:** Honour memory budgets, GPU feature toggles and acceptance tests. Keep code portable across platforms. Monitor GPU memory usage and avoid host-visible memory fragmentation.
+- When a Rust struct has `#[pyclass]` but no corresponding `m.add_class::<T>()?;` in the `#[pymodule]` init function, the class is invisible to Python even though it compiles fine. Always check that every `#[pyclass]` has a matching registration in `src/lib.rs`.
+- When importing multiple types from the same module (e.g., `crate::sdf::py`), consolidate into a single `use` statement with a braced group rather than adding separate `use` lines per type.
+- Negative contract tests ("X is NOT registered") should be flipped to positive assertions ("X IS registered") when the registration is intentionally added. Also add construction tests that verify the class is not just importable but actually usable (constructible, methods callable).
+- The `EXPECTED_CLASSES` list in Section 1 of `test_api_contracts.py` must be updated whenever new `m.add_class` registrations are added, otherwise the parametrized existence test won't cover them.
 
-## 2. Clean code fundamentals
+## P0.4: Resolve Mesh TBN Drift (2026-02-19)
 
-Clean code is readable, predictable and easy to change. Bad code compounds costs over time. This section distils the core practices you must follow.
+- When Rust code is gated behind a Cargo feature flag (e.g., `#[cfg(feature = "enable-tbn")]`), you must also add that feature to the maturin build features in `pyproject.toml`. Otherwise the module compiles but the functions are excluded from the extension. The `pyproject.toml` `[tool.maturin].features` list is the single source of truth for which features are included in the Python wheel.
+- PyO3 `#[pyfunction]` wrappers that convert Rust structs to Python dicts should use a shared helper function (e.g., `tbn_result_to_py_dict`) to avoid duplicating dict-building logic across multiple wrapper functions.
+- When the Python wrapper (e.g., `mesh.py`) has a feature-detection guard like `_HAS_TBN = hasattr(_forge3d, 'mesh_generate_cube_tbn')`, simply registering the function in the pymodule is enough to flip the flag. No changes to the Python wrapper itself are needed.
+- For feature-gated registrations in `lib.rs`, wrap related function registrations in a `#[cfg(feature = "...")]` block to keep them conditional, matching the module-level gating in `mod.rs`.
+- The `EXPECTED_FUNCTIONS` list in the contract tests should be updated alongside registration to maintain the contract lock.
 
-### 2.1 Discipline and professionalism
+## P1.1: SSGI/SSR Settings Wiring (2026-02-19)
 
-* **Treat cleanliness as mandatory:** Maintaining tidy code is a professional obligation, not a luxury. Messy code slows progress and hurts maintainability.
-* **Keep files small:** New source files must remain under about 300 lines. Split large files into logical modules.
-* **Leave things better:** Whenever you touch a file, improve at least one small thing. Small refactorings accumulate and pay off.
-* **Balance shipping and quality:** Even under deadline pressure, carve out time for minimal refactoring. Cleanliness now saves time later.
+- When adding state tracking to `Scene` for a new feature (SSGI, SSR, bloom, etc.), follow the pattern: add fields to the struct, initialize with defaults in the constructor, add `#[pymethods]` for enable/disable/is_enabled/set_settings/get_settings, and update the `.pyi` type stubs.
+- `get_*_settings()` should return a dict (not a typed object) for maximum flexibility and compatibility with the Python side. Use `pyo3::types::PyDict::new(py)` and `dict.set_item(...)`.
+- Behavior tests for Scene methods should test at the class level (`hasattr(_native.Scene, "method_name")`) when instance construction is blocked by GPU/shader issues. This avoids test fragility while still asserting the API contract.
 
-### 2.2 Small units and naming
+## P1.2: Bloom Execute Wiring via Resource Pool (2026-02-19)
 
-* **Single responsibility:** Keep functions, classes and modules tiny and focused on one thing. Each class must have one dominant reason to change.
-* **Meaningful names:** Names must reveal intent. Use nouns for data structures (e.g. `mesh`, `camera_config`) and verbs for functions (e.g. `load_texture`, `submit_frame`). Avoid misleading, ambiguous or inconsistent terminology, unnecessary abbreviations and overloaded words. Names must be pronounceable and searchable.
-* **Consistent vocabulary:** Use one term per concept throughout the codebase. Distinguish GPU concepts (e.g. `command_buffer`, `descriptor_set`) from domain concepts (e.g. `elevation_tile`, `landcover_class`).
+> HISTORICAL (superseded 2026-07-10): CENSOR deleted `PostFxEffect`, `BloomEffect`, `PostFxResourcePool`, and `PostFxChain` as zero-caller dead structure. The notes below document the original wiring only; `BloomConfig` and Scene's CPU bloom path remain live.
 
-### 2.3 Comments and documentation
+- The `PostFxEffect::execute()` trait method needs `queue: &Queue` to upload uniform data before dispatching compute passes. When modifying a trait signature, check that the only implementor is `BloomEffect` to avoid a wider refactor.
+- `BloomEffect` differs from `TerrainBloomProcessor` in that it must use the `PostFxResourcePool`'s ping-pong texture pairs for intermediate storage rather than owning its own textures. Allocate pairs during `initialize()` and retrieve views during `execute()`.
+- The bloom composite pass requires a **4-binding layout** (original + bloom + output + uniforms), distinct from the 3-binding brightpass/blur layouts. This was missing from the original stub and had to be added alongside the composite pipeline and shader loading.
+- Bloom default-off semantics are critical for backward compatibility: `BloomConfig::default().enabled == false`, and `execute()` returns `Ok(())` immediately when disabled.
+- The `PostFxChain::execute_chain()` must also accept `queue` and forward it to each effect's `execute()` call.
 
-* **Comment why, not what:** Prefer expressing intent through clear code. Comments must explain *why* decisions were made, describe non-obvious consequences or document legal/regulatory notes. They must not restate the code.
-* **Use API documentation:** Public interfaces deserve carefully written docstrings or Sphinx documentation. Keep these up-to-date when signatures or behavior change.
-* **Avoid clutter:** Do not leave stale comments, commented-out code, journal notes (“changed this on date X”) or noise comments like `// increment i`. Source control tracks history, and the code must speak for itself.
+## P2.1: Point Cloud GPU Rendering Path (2026-02-19)
 
-### 2.4 Formatting and whitespace
+- The Rust `PointBuffer` stores positions as flat `Vec<f32>` [x,y,z,...] and colors as `Option<Vec<u8>>` [r,g,b,...]. The `create_gpu_buffer()` method interleaves them into [x,y,z,r,g,b] per point, normalizing u8 colors to 0..1 f32. Default is white when no colors are present.
+- PyO3 bindings for simple data structs work best as thin wrapper types (e.g., `PyPointBuffer` wrapping `pointcloud::PointBuffer`) rather than deriving `#[pyclass]` directly on the Rust struct, because the inner struct lacks `Clone`/`Copy` and holds non-PyO3-compatible fields.
+- When returning numpy arrays from PyO3, prefer `PyArray1::from_vec_bound(py, data)` over the deprecated `from_vec(py, data)` in pyo3 0.21+.
+- Constructor validation for `PointBuffer` (positions length divisible by 3, colors matching point count) prevents downstream GPU buffer mismatches. Always validate at the boundary.
+- The `renderer.rs` file (353 lines) is slightly over the 300-line guideline due to pre-existing duplication between `load_copc_points` and `load_ept_points`. A future refactor could extract a common `load_points_generic` helper.
+- `MemoryReport` separates observation from policy: it reports cache_used, cache_budget, utilization, and entry_count without deciding what to do about high utilization. This keeps the renderer testable without GPU access.
 
-* **Vertical whitespace:** Group related lines into blocks separated by blank lines. Keep related code vertically close and separate unrelated concepts.
-* **Horizontal spacing and indentation:** Use spaces to break up complex expressions. Maintain consistent indentation to reflect scope. Let automated formatters enforce the team style and avoid manual alignment that breaks easily when code changes.
+## P2.2: COPC LAZ Decompression Feature Gate (2026-02-20)
 
-### 2.5 Functions and argument lists
+- The `laz` crate is a transitive dependency via `las = { features = ["laz"] }` but must be added as a direct optional dependency (`laz = { version = "0.9", optional = true }`) to use its API directly in `copc_decode.rs`. A marker feature alone (`copc_laz = []`) is insufficient since `use laz::...` requires the crate to be a direct dependency.
+- When splitting a file to stay under 300 lines, the natural boundary for COPC is dataset/hierarchy (copc.rs) vs chunk decoding/parsing (copc_decode.rs). The decode module uses `pub(crate)` visibility to expose `decode_chunk` and `parse_uncompressed_points` only within the crate.
+- For feature-gated code using `#[cfg(feature = "copc_laz")]`, the non-feature path must explicitly suppress unused-variable warnings using `let _ = (data, point_count, ...)` or the compiler will warn about unused parameters.
+- The COPC file format stores LAZ compression parameters in a VLR with user_id "laszip encoded" and record_id 22204. The existing code only read the first VLR (COPC info); the fix iterates all `num_vlrs` VLRs to also capture the LAZ VLR.
+- The MtStHelens.laz fixture uses NAD83 State Plane Washington South coordinates (US feet), not UTM. Always check actual coordinate values before writing range assertions in tests.
+- When testing LAZ decompression end-to-end from Python, the `las::Reader` already decompresses LAZ transparently. Exposing a `read_laz_points_info()` PyO3 function that returns (count, coords, has_rgb) provides a lightweight fixture validation without requiring a COPC-specific fixture file.
 
-* **Tiny functions:** Functions must be very small and operate at one level of abstraction. Code must read like well-structured prose. Respect the step-down rule: high-level policy functions call lower-level detail functions in top-down order.
-* **Manage parameters:** Limit argument lists. Group related parameters into structs or tuples; avoid flag arguments and output parameters. Functions must either perform an action (command) or answer a question (query), not both.
-* **Minimise side effects:** Side effects must be explicit or minimised. Use Rust’s `Result`/`Option` types (or exceptions in other languages) rather than scattering error codes. Isolate error handling so it does not pollute main logic.
+## P2.3: Labels Python Bindings (2026-02-20)
 
-### 2.6 Refactoring methods
+- For PyO3 bindings of simple config structs like `LabelStyle`, follow the established `PySelectionStyle`/`PyHighlightStyle` pattern: separate `#[pyclass]` struct with `#[pyo3(get, set)]` on each field, a `#[new]` constructor with default values matching the Rust `Default` impl, bidirectional `From` conversions, and `__repr__`.
+- When exposing `[f32; 4]` color arrays to Python, convert to/from tuples `(f32, f32, f32, f32)` rather than `Vec<f32>` for consistency with other bindings (e.g., `PySelectionStyle.color`). Same for `[f32; 2]` offsets.
+- For `f32::MAX` default values in Rust, use the literal value `3.4028235e38` in the `#[pyo3(signature)]` since PyO3 doesn't evaluate Rust constants in signature defaults.
+- Nested PyO3 classes (e.g., `PyLabelFlags` inside `PyLabelStyle`) must also be registered with `m.add_class::<>()` and derive `Clone`. When used as a field in another `#[pyclass]`, the `#[pyo3(get, set)]` attribute works seamlessly.
+- New `py_bindings.rs` submodules should be declared unconditionally in `mod.rs` (not behind `cfg(feature)`), with the `#[cfg(feature = "extension-module")]` guard on individual items inside the file. This matches the pattern used by `lighting/py_bindings.rs` and `terrain/cog/py_bindings.rs`.
 
-* **Correctness first:** When improving a method, ensure behavior is correct and covered by tests before refactoring.
-* **Extract and clarify:** Break big functions into smaller ones with meaningful names. Clarify names, remove duplication and separate concerns. Use extraction to discover latent classes and domain concepts.
-* **File structure:** Organise files like a newspaper: high-level concepts at the top, then details. Apply the step-down rule at the file level; avoid mixing high-level orchestration with low-level operations.
+## SUTURA: Zero-Placeholder MapScene (2026-07-07)
 
-## 3. Design, testing, and AI assistance
+- The `allow_placeholder` escape hatch is gone: `MapScene.render` either draws through the native GPU-terrain path or raises `MapSceneNativeUnavailable`, whose `.diagnostics` carry structured `{"status": "diagnostic_block", "layer", "reason", "required_native"}` dicts built by `_map_scene_validation.diagnostic_block`. Never reintroduce a CPU placeholder branch; `tests/test_mapscene_sutura_integrity.py::test_no_allow_placeholder_symbol` greps the whole package for regressions.
+- Depth-occlusion label culling lives ONLY in `MapScene.compile_plan()`, which is a total function of the serialized recipe (CPU camera/terrain sampler, never a live GPU depth frame). `_render_native_offscreen_result` requires a `CompiledScenePlan` and mutates no label state; `MapScene.render` compiles on demand when `compiled_plan` is None.
+- The frozen compiled plan (label plans + per-label visibility flags keyed by a camera+terrain hash) is stored in new `RecipeManifest.compiled_label_plans` / `depth_cull` fields. `manifest_to_json` canonicalizes floats (`allow_nan=False`, `-0.0 -> 0.0`) so `to_json -> from_json -> to_json` round-trips byte-identically.
+- `BUNDLE_VERSION` is 3: bundles persist `scene/compiled_plan.json` and `MapScene.load_bundle` rehydrates it verbatim; v2 bundles (no compiled plan) are recompiled once on load.
+- Dataclass serialization asymmetries (`None` vs `[]` from `_sequence`) silently break byte-identical validation reports after a bundle round-trip — normalize at the decode boundary (`_layer_from_dict`), e.g. `bounds=data.get("bounds") or None`.
+- When a test asserts exact equality on `last_render_metadata`, pop nondeterministic timing keys (`offline_accumulation_ms`, `timing_source`) first; they come from `time.perf_counter` in `_render_terrain_renderer_result`.
 
-### 3.0 AI Evidence & Stop-Conditions
+## PROMETHEUS Remediation: Audit Fix Pass (2026-07-08)
 
-1. **No “DONE/PASS” without pasted command output.** Every checklist item must include the raw terminal output block.
-2. **Always include a “Remaining checklist” section** at the end of every report; any unchecked item blocks “done”.
-3. **Never add new scripts/tools/logging** unless the task explicitly asks—or you first justify it as unavoidable and minimal.
-4. **Treat presets as schema-bound**: before editing, print/quote the exact preset keys read by the loader and where they’re parsed.
-5. **For any new CLI flag**: update *all three* (argparse definition, preset param_map, CLI override precedence map) or explain why not.
-6. **Boolean flags require explicit precedence semantics**: define how `--flag`, `--no-flag`, defaults, and preset values interact.
-7. **A/B tests must specify**: identical scene, identical camera, identical preset baseline, *only one variable changed*.
-8. **IBL/GI validation requires a “forced impact” scene**: if delta is near-zero, create a test case where GI must change output (e.g., kill sun, boost IBL, or use controlled material).
-9. **Logs are not proof of effect.** Require numeric deltas (ROI metrics, histogram, luminance stats) or pixel diffs.
-10. **Whenever you modify shader branching**, add a runtime “feature bit” readback or visible debug mode (only if requested) to prove branch execution.
-11. **Do not cite line numbers as proof** unless you paste the relevant snippet from the current tree.
-12. **Warnings policy**: if cargo produces warnings, state whether any are new; if new, fix or justify explicitly.
-13. **Regression policy**: define the canonical verification suite (exact commands) and run all of it before concluding.
-14. **Add a test when you fix a bug** (esp. precedence bugs): unit test or integration test that fails on the old behavior.
-15. **Preserve baselines by construction**: new features default off; presets pin old behavior; comparisons must include the pinned preset.
-16. **Don’t “handwave minimal impact.”** If a feature is claimed to work, provide at least one case where it measurably changes output.
-17. **Separate “config honored” vs “render changed”** as two different acceptance checks.
-18. **Document assumptions**: if anything is assumed (adapter support, sRGB format selection, etc.), list it + how to verify.
-19. **Edits must be minimal and attributable**: prefer one layer at a time; if multiple layers change, explain the dependency forcing it.
-20. **Always end with “What remains / risks”** even when everything is green (e.g., “no automated test yet for X”, “GI delta small in this scene”).
-21. **No “root cause found” without a falsifiable hypothesis + disproof of alternatives.** Provide (a) hypothesis, (b) minimal experiment, (c) result, (d) what it rules out. If any of these is missing, stop.
-22. **Do not generalize from a single scene.** If a rendering feature seems to have “no effect,” you must add a *forced-edge/forced-impact* scene that amplifies the expected difference (e.g., hard shadow edge, occluder silhouette). Otherwise, stop.
-23. **Never “fix” by changing product meaning.** Do not remove/rename user-facing modes (e.g., `vsm/evsm/msm/csm`) unless the task explicitly instructs it. If you believe removal is necessary, stop and produce a decision memo with tradeoffs and a migration plan.
-24. **Shadow terminology must be explicit.** Distinguish **pipeline** vs **filter** vs **technique** (e.g., “CSM pipeline + PCF filter”). Any ambiguity in code/CLI/help must be resolved with clear naming and docs.
-25. **Uniform-layout changes require hard proof.** If you touch a Rust↔WGSL uniform, you must provide: (a) Rust `size_of` + `align_of`, (b) WGSL struct snippet, (c) `offset_of!` table for all fields used by shader, and (d) at least one runtime wire-test proving the shader reads the intended value.
-26. **Shader-compile provenance is mandatory.** When shader edits are involved, include a “wire test” (sentinel-driven visible output) plus the exact rebuild/install commands and their raw output. If you cannot prove the new shader is in the built extension, stop.
-27. **Do not introduce debug modes as permanent API surface.** Debug toggles must be (a) behind an existing debug flag mechanism, (b) default-off, (c) documented as temporary, and (d) removed or guarded before final merge unless explicitly requested.
-28. **No “hash-only” conclusions for perceptual claims.** If claiming “looks flatter / more dramatic,” you must back it with at least one numeric perceptual proxy: edge-width histogram on shadow boundaries, ROI gradient magnitude stats, or pixel-diff heatmap summary. Hashes alone are insufficient.
-29. **Camera semantics must be printed, not assumed.** For any camera issue (phi/theta/fov), print computed `eye`, `target`, `up`, and derived basis vectors (or matrix) for at least 2 settings, and show that only the intended variable changed.
-30. **Perspective vs orthographic claims require a geometry probe.** Provide a lighting-independent probe render (e.g., view-space depth visualization) demonstrating FOV/theta changes in *geometry*, not just shading. Without this probe, stop.
-31. **Reference matching must be parameterized.** When comparing to Blender/reference images, provide a mapping table: coordinate system, FOV, camera elevation, azimuth, exposure/tonemap, sun direction, units (meters/world scale). If you cannot map parameters, stop and state what is unknown.
-32. **Do not “explain away” user observations with heuristics.** E.g., “camera-sun alignment causes flatness” is not acceptable unless you show an A/B where only alignment changes and the specific missing effect appears/disappears.
-33. **Avoid scope creep via “helpful” new features.** Do not add new rendering paths (mesh mode, ray reconstruction, etc.) unless asked. If you believe it’s required, provide a strict minimal-change plan and stop before implementing until the plan is acknowledged in the task.
-34. **Respect the frozen default behavior.** Any new path must be opt-in with defaults unchanged, and must include a pinned preset demonstrating the old behavior. If you changed defaults inadvertently, stop and revert.
-35. **No silent fallback behavior.** If a requested technique is not implemented end-to-end, error early with a clear message that includes: what is missing (format/passes/blur), where it would be implemented, and what to use instead.
-36. **Tests must prove the *user-facing* promise.** If the promise is “technique changes shadows,” add an integration test that renders a forced-edge scene and asserts a non-trivial difference between techniques. Unit tests of parsing/validation do not satisfy this.
-37. **Stop on contradictory evidence.** If an experiment contradicts your hypothesis (e.g., hardcoded shader return doesn’t change output), you must stop, summarize the contradiction, and propose the next smallest diagnostic step—no large refactors.
-38. **No “it’s cached” without evidence.** If you claim caching/build reuse, you must show build logs or timestamps proving the artifact didn’t rebuild, then show the fix that forces rebuild. Otherwise, do not mention caching as cause.
-39. **Do not change CLI value sets casually.** If you change accepted values (e.g., `--shadows csm`), you must: update help text, presets, docs, and tests in one commit, and provide a migration note. If not, stop.
-40. **Explicit deliverables for every decision.** When a decision is made (remove feature vs implement), list concrete deliverables: files, functions, tests, acceptance renders, and stop-conditions. If you can’t enumerate deliverables, stop.
+- The terrain PT reservoir now uses the CANONICAL ReSTIR layout (`src/path_tracing/restir/types.rs` `Reservoir`/`LightSample`, 80-byte storage stride). When a WGSL struct must match a Rust `Pod` struct in a storage array, verify the STRIDE, not the field list — the original ad-hoc `TerrainReservoir` had an 80-byte WGSL stride against a 64-byte Rust allocation and wgpu will not catch a short runtime-sized array until the last pixels write out of the bound range.
+- Real temporal/spatial reuse = dispatching the existing `pt_restir_temporal.wgsl`/`pt_restir_spatial.wgsl` as standalone pipelines inside `HybridPathTracer` with three canonical reservoir buffers (curr candidates -> temporal merges prev+curr -> out -> spatial writes back into prev). The kernel M-clamps prev in place (cap 512) before each merge, otherwise `m`/`w_sum` grow ~9x per spatial pass and overflow within ~40 frames.
+- The spatial pass needs a G-buffer (`gbuffer_nr`/`gbuffer_pos` at group(1) bindings 10/11) for target-pdf re-evaluation. For a static scene + deterministic camera, write it ONCE from a dedicated entry (`main_terrain_gbuffer`) with its OWN pipeline layout — keeping those two storage bindings out of the main kernel's layout is what keeps every pipeline within 8 storage buffers per compute stage.
+- Bind-group portability: lighting moved from group(4) to group(0)@binding(1) so all hybrid pipelines fit `max_bind_groups = 4`. When a shader comment claims "consolidated to stay within max_bind_groups=4", count the actual pipeline-layout groups — the claim had drifted.
+- `HybridScene::dummy_storage_buffer()` must cover ONE ELEMENT of the largest runtime-sized array it stands in for (WGSL `BvhNode` = 48 bytes); a 4-byte dummy fails wgpu validation with "Buffer is bound with size 4 where the shader expects N" only at dispatch time.
+- Memory-tracker hygiene for multi-resource render paths: wrap every tracked allocation in a Drop guard (`TrackedGpu`) and implement `Drop` on tracked wrapper types (`TerrainMinMaxPyramid`, `TerrainPtScene`) so `?`/early-return paths cannot leak tracker state. Gate the budget on tracker metrics captured AFTER all allocations, not on `peak_host_visible_bytes` alone (device-local resources never appear in host-visible metrics).
+- "Variance across the last N frames" (02-prometheus.md:59) is implementable as a WINDOWED Welford over the running-mean luminance: reset at `frame_index % window == 0`, gate on `m2/(n-1)` at window boundaries. Raw per-frame sample variance never falls for a stochastic estimator; variance of the running mean does.
+- Background Bash gotcha that bit this session twice: `cmd | tail -N` in a background task truncates the retained log AND masks the exit code (pipeline status = tail's). Redirect to a scratchpad file and grep it instead.
 
-### 3.1 Test-driven practices
+## BOP-P2-02: Clipmap Geometry Provider + Height Streaming (2026-07-09)
 
-* **TDD and TCR:** Embrace test-driven development (write a failing test → make it pass → refactor) and Test & Commit or Revert (small changes must keep the main branch green). Work in small, reversible increments.
-* **Tests are code:** Tests deserve the same cleanliness as production code. Keep them fast, isolated, repeatable, self-validating and timely (F.I.R.S.T.). Use helpers to build a domain-specific language for tests. Each test must usually perform one action and assert one essential condition.
-* **Acceptance tests:** Define clear user-level acceptance criteria and automate them. Integrate acceptance tests into continuous builds. They catch cross-cutting issues that unit tests may miss.
-* **High coverage goal:** Aim for asymptotically high coverage (approaching 100 % lines and branches). High coverage is the enabling factor for aggressive refactoring: you cannot maximise expression or minimise duplication and size without tests.
+- The 2026-07-05 audit's "adding the clipmap vertex entry to the shared terrain shader crashed Vulkan pipeline validation/construction" no longer reproduces on the current wgpu/driver stack. When a backend-conditional fallback exists only because of a historical crash, re-verify the crash before building more machinery around the gate — removing the two `Backend::Vulkan` checks and rendering produced near-identical output to the recorded DX12 evidence (RGB sum 1878111 vs 1877131).
+- WGSL entry points cost nothing until a pipeline uses them: moving `vs_clipmap_main` from a Rust `push_str` hack into `terrain_pbr_pom.wgsl` is safe for every other pipeline compiled from the same preprocessed module (`vs_main`, AOV, offline HDR), because wgpu validates the resource interface per entry point at pipeline creation, not per module.
+- `cargo test <filter> --lib` without `--features extension-module` silently skips the entire `src/terrain/renderer/` tree. A run that reports "N passed, hundreds filtered out" can still mean *your new tests never ran* — check the module paths in the reported test names, then re-run with the feature.
+- `make_ring_skirts` stitched curtain quads across row/strip boundaries ("Simplified: add all for now"), creating triangles spanning the whole ring — caught by `tests/test_geomorph_seams.py` (max edge 4360 on a 1000 m extent). Skirt adjacency must be row-aware: pass `row_width = resolution + 1` and skip pairs where `i % row_width == 0`. When a generator comment says "simplified for now", assume a test somewhere is already red because of it.
+- The fixed-LOD `HeightMosaic` mode (slot = tile coords) makes the atlas a direct geographic mosaic that binds as `height_tex` with plain [0,1] UVs — no page-table indirection needed in the mega-shader. Coarse-prefill (low-res read upsampled per tile at enable time) is what turns "tiles in flight" into "coarse terrain" instead of holes.
+- `ClipmapStreamer::update()` only emits center/corner ring tiles, so camera-driven demand alone never converges full residency; pair it with a nearest-first top-up loop through `AsyncTileLoader::request()` (which already dedups and enforces max-in-flight backpressure).
+- Clipmap vertex UVs are world-anchored (`(world + extent/2) / extent`), so recentering the ring mesh on a moving camera keeps DEM alignment for free; putting the streaming center in the geometry cache key gives regeneration-on-move with zero per-frame CPU mesh cost when stationary.
+- Ten P2 recipe goldens (auto_water, clipmap, cloud_shadows, copc, arabic, screen-space pair, textured_gltf, thematic, tiles3d) were explicitly listed in `.gitignore` — they existed only on this machine while the plan claimed "intended baselines are committed". When a golden gate depends on files, check `git ls-files` for them, not just the working tree.
 
-### 3.2 AI-assisted development
+## CENSOR validation policy (2026-08-05)
 
-* **Sceptical use of AI:** Treat AI-generated code as a starting point, not a final answer. Expect it to be incomplete or wrong. Review and refactor AI output rigorously.
-* **Prompt-driven programming:** Use prompts as a tool to generate ideas, but always verify the design and architecture yourself. AI does not replace engineering judgement.
+- CENSOR is a small architectural execution-truth contract. Routine changes preserve capability negotiation, explicit degradations, tracked allocations, enforce-by-default budgeting, certificate/schema/tamper behavior, shader-use reporting, and honest probe outcomes.
+- A downstream prompt that depends on CENSOR consumes those interfaces and invariants; it does not inherit CENSOR's full closure suite.
+- The stable hosted pull-request gate is `PR Core Success`. Complete Python/Rust/platform matrices, production signing, candidate-selected goldens, physical GPU checks, and scratch red-proof corruption are acceptance/release evidence reported by `Full Acceptance Summary`, not routine branch protection. See `docs/censor-validation-policy.md`.
+- Production signing is required only in protected acceptance/release workflows. Routine internal and fork PRs remain explicitly untrusted and must pass canonicalization, certificate-contract, and tamper-rejection tests without `FORGE3D_CERT_SIGNING_KEY`.
 
-### 3.3 Simplicity and YAGNI
+## CENSOR (2026-07-09/10, historical closure record)
 
-* **Untangled design:** Simplicity means untangled design. Achieving simplicity requires effortful refactoring, not just fewer lines.
-* **YAGNI:** Question speculative hooks. Only add extension points when you have strong, concrete reasons. Don’t add code for imagined future requirements.
-* **Four simple design rules:** In order of priority: (1) code is covered by tests; (2) code maximises expression (intent is clear); (3) duplication is minimised; (4) size is minimised without compromising the first three rules. Follow this sequence when improving design.
+- Project-wide honesty pass. Earlier areas (prior tasks): capability negotiation replaced the `Features::empty()` device request so the device advertises what it actually enables; the host-visible budget default flipped to ENFORCE (`BUDGET_POLICY_ENFORCE`), over-budget host-visible allocations now return `RenderError::Budget`; a source-level allocation gate (`tests/test_allocation_gate.py`) forbids raw `create_buffer`/`create_texture` outside `src/core/resource_tracker.rs`; and a signed `RenderCertificate` + verifier attests real render provenance.
+- Task 14 (dead-feature + dead-structure removal): deleted six features from `Cargo.toml [features]` that had ZERO `#[cfg(feature="…")]` refs anywhere in `src/`/`tests/`/`benches/`/`build.rs` — `terrain_spike`, `exr` (the standalone marker only; `images = ["dep:exr"]` kept because the `exr` crate is still an optional dep the AOV path uses), `enable-ibl`, `enable-csm`, `enable-render-bundles`, `enable-memory-pools`. `terrain_spike` guarded nothing, so its module already compiled unconditionally and was left alone.
+- The current portable feature inventory is `default,async_readback,copc_laz,cog_streaming,gis-remote,geos-topology,weighted-oit,wsI_bigbuf,wsI_double_buf,enable-pbr,enable-tbn,enable-normal-mapping,enable-hdr-offscreen,enable-renderer-config,enable-staging-rings,shader-contract-asserts`. `.github/workflows/ci.yml` and `.cargo/config.toml` are authoritative; routine versus full execution is defined by the current workflow scope, not this historical list. Gate (c) in `tests/test_no_silent_degradation.py` locks routing and consistency.
+- Dead structure — all confirmed zero external callers before deletion. The final closure deletes the complete legacy `PostFxChain`/`PostFxEffect`/`PostFxResourcePool` graph and its unreachable standalone `BloomEffect`, while retaining the live `BloomConfig` used by Scene's real CPU postfx path. The zero-caller legacy `src/core/framegraph.rs` wrapper and zero-caller `TonemapProcessor` were also deleted; `framegraph_impl` remains because diagnostics exercises it, and `core::tonemap::resolve_reference_hdr_to_rgba8` remains as the authoritative adjudication resolve. Earlier deletions also removed render bundles and the parallel `src/render/memory_budget.rs`; the live `src/util/memory_budget.rs` IBL estimators are untouched.
+- Viewer bind groups are cached by resource identity in `viewer/render/main_loop/postfx_cache.rs`, invalidated on resize and IBL replacement, and the frame-loop `postfx.rs` contains no `create_bind_group` calls. Snapshot composite bind groups are created lazily only on a cache miss; routine frames allocate none.
+- After deleting a method, sweep the file's imports: removing `execute_chain` orphaned `RenderError` and `GpuTimingManager` in `chain.rs`, and `postfx_apply_noop` orphaned `use wgpu::*;` in `postfx/mod.rs`. Unused-import warnings are `-D warnings` clippy failures, so this is not optional cleanup.
+- F-11 closure removed the temporary sky/fog frame-loop exemptions: their bind groups are miss-only caches, resize invalidates every cache whose texture/depth identity changes, and the routine frame files contain no bind-group or sampler creation.
+- F-06 production certificates use a random Ed25519 seed stored only as the `FORGE3D_CERT_SIGNING_KEY` Actions secret. The tracked public key and all committed certificates rotate atomically; protected acceptance/release lanes fail without the secret or on any key/signature mismatch. Routine internal and fork PRs are explicitly marked untrusted and never require the secret.
+- Pre-existing red found during verification (NOT caused by Task 14): `offscreen::adjudication_raster::tests::raster_twin_is_explicitly_blocked_and_reuses_shared_infra` asserted `forward.rs` contains the literal `global_tracker()`, which sibling CENSOR commit `f488592d` ("drop redundant manual tracking") had removed. RESOLVED in `a9f1e05b`: the lock now asserts the honest new invariant (`read_hdr_texture` + `tracked_create_texture`) and the test is green in the curated matrix.
+- Historical red-proof note: CI runners carried a newer clippy than local stable; three lints (`iter_kv_map`, `manual_filter`, needless `&` in `println!`) failed the acceptance run and were fixed at the source. This does not make scratch red-proof reproduction a routine PR requirement.
 
-## 4. SOLID and component principles
+## CENSOR audit remediation (2026-07-10, historical acceptance record)
 
-Mid-level principles govern how to organise functions and data into cohesive, reusable components. They apply regardless of whether your language uses classes.
+- The independent Fable 5 audit (local `docs/audits/fable5-moonshots/14-censor-implementation-audit.md`; `docs/audits/` is git-ignored by policy) scored 12/20 requirements `full`, 8 `partial`. Remediation closed the code-side gaps in one pass:
+- **Golden negative control (F-02):** `UPDATE_GOLDENS` was bound at import, so the control's `monkeypatch.delenv` was dead code — under `FORGE3D_UPDATE_RECIPE_GOLDENS=1` the "rejecting" control would have COPIED the corrupted image over the committed golden. Update-mode is now the call-time `_update_goldens_enabled()`, the control simulates a refresh run (setenv → delenv) and asserts the golden's bytes are untouched. Lesson: any env-driven test-mode flag read at module import defeats per-test monkeypatching.
+- **Live `gpu_ms` everywhere (F-04):** new `OneShotTiming` wrapper in `core/gpu_timing.rs` (also `for_device` for renderers owning a non-global device, e.g. TerrainSpike). Every certified GPU render path now records live per-pass timings — vector oit/pick/fill/demo, adjudication (raster fully; PT frame-0 representative region — a wavefront frame spans multiple encoders), hybrid PT (frame-0 per pipeline), instancing, spike, offline batch (first-sample representative), debug pattern, BRDF tile (its dormant timestamp query set finally gets READ). `timestamp_valid` is now derived (`begin != 0 && end >= begin`), and all record loops report invalid stamps as 0.0. Pass labels/orders unchanged ⇒ signed payloads byte-identical ⇒ committed certificates stayed valid.
+- **Render-surface honesty (F-05):** `render_brdf_tile{,_overrides}` gained the `certificate=` contract; `test_render_certificate_contract.py` now sweeps every public `render_*` callable (forge3d + `_forge3d`) — each must take `certificate=` or sit in `DOCUMENTED_EXCLUSIONS` with a reason mirrored in its docstring.
+- **Probe honesty (F-10):** `terrain_ci_probe.py` exit codes now distinguish ABSENT (2: no CI-safe adapter → marker + job success) from CRASH (3: adapter present, smoke render raised → golden job FAILS). The probe step lost its `continue-on-error`.
+- **Gates hardened (F-08/F-09/F-11):** allocation gate adds UFCS/`create_texture_with_data`/line-split patterns (immediately caught a helper false-positive — pattern narrowed to `Device::create_*`); dead-structure gate greps forbidden symbols repo-wide and checks the whole frame-loop dir against a documented bind-group allowlist; a new capability gate rejects `request_device(&wgpu::DeviceDescriptor::default()` in production code, and `extrude_polygon_gpu_py` now uses the negotiated global context instead of a private default device.
+- **Ledger cross-invariant (F-07):** `finish_ledger_capture` debug-asserts equality on both axes between the ledger and `ResourceRegistry`'s exact `ResourceHandle` subset (the public registry totals intentionally also include estimate-only legacy bookkeeping); mid-capture ownerless allocations are counted (only pre-existing ambient entries are excluded) — both the paired and deliberately unpaired cases are unit-locked.
+- Historical acceptance snapshot after remediation: `cargo fmt --check` / `forge3d-clippy` / curated `cargo test` (693 passed) / focused pytest (84 passed, 0 skipped, live RTX 3070) all green; determinism SHA unchanged across the refactor (`8e397b1a…`). Do not treat the full matrix or physical-GPU reproduction as a routine PR requirement.
 
-### 4.1 SOLID principles
+## ANAMNESIS completion audit (2026-07-22)
 
-* **Single Responsibility (SRP):** A module must have one, and only one, reason to change. Base responsibilities on actors (groups of people with distinct concerns). Do not bundle accounting, HR and DBA logic into a single class.
-* **Open/Closed (OCP):** Software artefacts must be open for extension but closed for modification. Extend behaviour by adding new modules or types rather than editing existing ones.
-* **Liskov Substitution (LSP):** Subtypes must be substitutable for their base types without changing client behaviour. Ensure that overrides respect the expectations of base contracts.
-* **Interface Segregation (ISP):** Clients must not depend on methods they do not use. Split large interfaces into smaller ones so each consumer depends only on what it needs.
-* **Dependency Inversion (DIP):** Depend on abstractions, not concretions. High-level modules must not directly import low-level details. Insert interfaces so low-level implementations depend on high-level policies.
+- A hermeticity test must exercise the public scheduler output, not compare a key against a second hand-written hash of the same inputs. The real-output mutation lane exposed that `render_sequence(..., capabilities=...)` discarded explicit capabilities for the built-in executor. Preserve explicit fingerprints on every executor; only probe native capabilities when an external renderer supplies none.
+- A warm-store index that still opens every entry's `meta.json` before loading defeats the cache on Windows. Validate the fast pack in memory, compare its key set with the directory inventory, and fall back to the full metadata scan only on mismatch. Count the fast-pack payload against `max_bytes` and remove the on-disk pack before writes/GC so the optimization cannot exceed the store budget.
+- Cross-backend portability requires two independent physical renders. A consumer may enter the portable TERRA equivalence class only after its own output matches the committed golden and its adapter metadata proves a non-software DX12 device; otherwise emit `ABSENT` rather than treating a cached producer blob as proof of consumer determinism.
 
-### 4.2 Component cohesion and coupling
+## SIDERA sun-control closure (2026-07-26)
 
-* **Release/Reuse Equivalence (REP):** Reuse and release go hand-in-hand. Package reusable classes/functions as a single unit with a clear version and release process.
-* **Common Closure (CCP):** Group classes that change for the same reasons into the same component. Align components with the forces that cause change.
-* **Common Reuse (CRP):** Users must not depend on code they do not reuse. Avoid bundling unrelated functionalities into one component; split components to reduce unnecessary dependencies.
-* **Acyclic Dependencies (ADP):** The component dependency graph must be acyclic. Cycles complicate understanding and builds.
-* **Stable Dependencies (SDP):** Depend in the direction of stability. Highly stable components (with many dependents and infrequent change) must not depend on volatile ones.
-* **Stable Abstractions (SAP):** A component must be as abstract as it is stable. Very stable components must contain mostly interfaces or policies, not concrete details. Volatile components can be more concrete.
+- The print-only `SetSunDirection` stub was fixed, not retained as a second path: observation and manual controls both update the live lit uniform and route terrain through `sync_terrain_sun_to_lit`. `forge3d.sky.set_observation` persists a process-level observation across viewer restarts; a later Python `ViewerHandle.set_sun` clears that replay, while a native terminal override is local to its viewer. Either manual path deactivates observation control in that viewer so reloads and intensity changes cannot mix the two sources.
+- Night rendering uses one 64-byte `NightInstance` storage layout for the 9,096-star Yale catalog, five planets, and the textured Moon. The Moon's quad basis points toward the projected Sun, its terminator uses exact illuminated-sphere geometry, and its LRO albedo comes from the NASA SVS CGI Moon Kit. Below the horizon, the live directional-light path switches from the Sun to a Krisciunas–Schaefer (1991) phase/extinction scale; the real Sun direction remains separate for the declared SIDERA −4° to −18° twilight ramp. The fixed Mauna Kea golden is generated only by `_astro_night_golden_frame`, and its certificate must name both models plus `astro.night.shader`.
 
-## 5. Architecture, boundaries and continuous design
+## SIDERA audit remediation (2026-07-28)
 
-### 5.1 Continuous design
+- **The Moon does not get annual aberration.** It shares Earth's barycentric velocity, so the +20.5″ aberration is cancelled almost exactly by the Moon's barycentric light-time displacement over the same 1.3 s; only the ~0.7″ geocentric retardation survives. Applying both was a silent double-count worth 20″ — it still passed the 30″ gate (22.30″), which is precisely why a gate with margin is not proof of a correct reduction. Fixing it took the Moon to 4.69″. The Sun keeps aberration-only (its light-time *is* the aberration); planets keep retarded-position + aberration.
+- **A gate that compares a function against a stored copy of its own output proves nothing.** Two shipped this way and both were replaced: GMST was checked against three hand-written constants (now: an independently coded IAU-1982/Aoki polynomial swept over 1,694 epochs, plus a third implementation in Python inside the test), and refraction was checked against a constant that *was* Sæmundsson's own output at 5° (error 1.1e-10 — the tell). DoD 4 asks for the *Bennett* value at 5° **apparent** altitude, so `unrefract_altitude` inverts the Sæmundsson fit first. Same family as the ANAMNESIS "second hand-written hash" note above.
+- **Ablation gates must run the pipeline they claim to characterise.** The precession ablation measured `DVec3::X` through the precession matrix — it would have stayed green with `precess_j2000_to_date` deleted from `catalog::star_instances`. It now runs all 9,096 catalog stars through the real reduction chain: max 22.27′, median 18.65′, min 0.30′. The min is *supposed* to be near zero (precession rotates about the ecliptic pole), and asserting it proves the measurement is precession and not something else.
+- **Source-grep tests must read the file they are about.** The `set_sun` stub gate read five downstream files but never `ipc_command.rs`; reverting that one file to its `println!` body left the test green.
+- **Golden bytes are backend-dependent.** In-process the night render is only two-run reproducible; equality with the committed PNG holds on a *pinned* backend, so that claim lives in a subprocess test with `WGPU_BACKENDS` set, exactly like `test_determinism_hash.py`, with a SHA-256 sidecar in `tests/goldens/determinism/`. `has_gpu()` is true for WARP/lavapipe, so byte-equality is additionally gated on `device_probe` proving a non-software adapter (ANAMNESIS ABSENT rule). `degradations == []` is likewise only true on a device granting every negotiated capability — assert the degradation *kinds* instead.
+- **Two viewer bugs the golden could never catch, because the golden does not use the viewer.** (1) `RENDER_ATTACHMENT` was added to `viewer.lit.output` instead of `viewer.sky.output` in `resize_render_targets`, so the first window resize with an active observation would fail wgpu validation; init and resize now share `sky_init::sky_output_descriptor`. (2) `vs_night` put quads at unit distance while the terrain camera clamps `near` to 1.0 world unit, clipping the entire night sky away in any real scene — fixed with the skybox depth pin (`vec4(clip.xy, 0.0, clip.w)`). A golden that allocates its own camera and target validates the shader, not the integration.
+- **Declared numbers must be gates.** `MANIFEST.toml`'s per-asset error budgets and sha256 values are now all asserted, and the ΔT residual is gated against Horizons' own `TDB−UT`/`UT1−UTC` columns rather than asserted in prose. The V-band photometric zero point was Allen's *spectral flux density* (3.6e−8 W m⁻² µm⁻¹) mislabelled as an irradiance — 11× too large, and invisible to every test because it cancels in the magnitude ratio the renderer uses. Now the band-integrated 3.19e−9 W m⁻², anchored by a test that the Sun's V-band irradiance stays below the solar constant.
+- Redistributed third-party data needs its notice shipped with it: `moon_terms.bin` is MIT-licensed and compiled into every wheel via `include_bytes!`, so `assets/astro/THIRD_PARTY_NOTICES.md` now carries the notice and the manifest points at it.
 
-* **Code is the design:** Over decades of software engineering, the consensus is that source code and configuration *are* the definitive design. Diagrams and documents are secondary and may become stale.
-* **Four C’s:** Use **Clarity**, **Conciseness**, **Confirmability** and **Cohesion** as continuous design criteria. Clarify intent after getting things working; remove redundancy; ensure behavior is testable; keep modules tightly cohesive. These criteria interact—optimising one at the expense of others is a mistake.
-* **Design is ongoing:** Design is not a phase that ends before coding. It happens every time you write code, test, and refactor. Plan to revisit the design continuously as requirements evolve.
+## TESSELLA stream unification (2026-07-27)
 
-### 5.2 Policy vs. details and keeping options open
+- Height is the fourth feedback-driven VT family. `HeightVtFamilyRuntime` keeps the R32Float `HeightMosaic` physical representation required for numeric elevation, while demand retention, `TileKey` identity, family budgets, residency accounting, public `vt_stats()`, and store-backed loading use the same policy as albedo, normal, and mask. Material feedback UVs feed height demand; camera ring requests are predictive prefetch. Both caller DEMs (`ReaderPageStore`) and COGs (`CogPageStore`) enter `AsyncTileLoader` through `VirtualTextureStore::page`; shipped synthetic-reader callers remain forbidden.
+- Material VT and COG height input share `VirtualTextureStore::page`. Packed material pages stay BC7/BC5 through the staging ring into a bindless three-texture atlas when the negotiated adapter grants BC compression and descriptor indexing; raw/single-atlas paths are explicit certificate degradations.
 
-* **Two values of software:** Delivering features is one value; the architecture’s shape is another. The latter enables change and longevity.
-* **Separate policy from details:** Decompose systems into high-level policy (business rules) and low-level details (databases, UI, frameworks). Treat policy as the core value to protect.
-* **Delay detail decisions:** Keep options open by deferring decisions about which database, web server, protocol or framework to use. Use interfaces to decouple policy from details; details plug into policy via inversion of control.
-* **Plug-in architecture:** Consider UI, databases and external integrations as plug-ins behind interfaces. High-level policy depends on abstract interfaces; low-level details implement those interfaces and depend on high-level policies.
-* **Dependency rule:** Across architectural boundaries, dependencies must point from details to policies. Business rules must not depend on UI, DB or frameworks. Use dependency inversion to enforce this direction.
+## CHRONOS 1.40 integration (2026-09-30)
 
-### 5.3 Clean architecture layers
+- **Glyph quads overlap, so a per-quad fade alpha is rounded once per quad.** Atlas cells (20 px) are wider than the advance (~7 px). Blending each quad into the 8-bit target at the CHRONOS fade alpha rounded overlap pixels twice and moved a channel 2 codes in one frame (all 17 such pixels lay under two or more quads). Fade a label run as one layer: draw it at full opacity, then `B + a * (over(L, B) - B)`, rounded once. Full-opacity output stays byte-identical.
+- **With 8-bit output, "< 1/255 per frame" cannot hold for a 1/256 fade step:** a pixel blended once can round all three channels in the same frame, a luminance step of exactly 1/255. Float Rec.709 sums land 1 ulp either side of 1/255, so compare luminance in integer weights (2126/7152/722) and gate channel steps exactly.
+- **A stacked-base branch cannot be integrated by merging its base.** `paris-eiffel-day-pt` was 325 commits behind main with 51 conflicts, including goldens and hashes, and PR #189's commits were mostly Paris-line commits. Rebuild the feature as new history on main from the resolved tree, drop hunks whose `git log -S` origin is the base line, and record every kept or dropped hunk. Check the base with `git merge-tree --write-tree origin/main <base>` first: CI merges the candidate into main in preflight, so a conflicting base produces no CI evidence.
+- **Check which lane a failing CI job belongs to before bisecting.** The "Visual Goldens" Metal failure (SSIM 0.000245) came from the Paris line's old hosted macOS job, which main's `ci.yml` no longer has. Rendered from the rebuilt head on the RTX 3070 (Vulkan), both atmosphere scenes were byte-identical to main. main's only Metal terrain lane requires `vars.FORGE3D_RUN_METAL_DIAGNOSTIC == '1'`; the variable is `true`, so that job never runs.
+- **Hosted macOS gives no Metal evidence.** `macos-14` exposes only the "Apple Paravirtual device"; `terrain_ci_probe.py` records it ABSENT, so the Metal golden job skips its Metal steps and the SUBSTRATIA diagnostic fails when enabled. Checking a `.metal.png` golden needs a physical Mac; keep `FORGE3D_RUN_METAL_DIAGNOSTIC` opt-in with `'1'`.
+- **Goldens rendered on a stacked base do not carry over to main.** The #190 recipe goldens came from the RTX 3070 on the Paris line; rebuilt on main, the terrain under the overlay and strokes differs (SSIM 0.968-0.994). Re-render every golden a rebuild touches on the lane that owns it, and check that the local render is pixel-identical to that lane's CI artifact before committing it.
+- **Canonical recipe goldens are compared only by `certificate-refresh.yml`** (main-only, the RTX 3070, no variant). CI's NVIDIA lane checks only `mapscene_terrain_raster.nvidia-vulkan.png`. Never regenerate with `FORGE3D_UPDATE_RECIPE_GOLDENS=1` outside that workflow: it also re-signs certificates with the dev key. Copy the rendered pixels instead.
+- **Compare every failing job's test IDs with main's nightly before fixing.** At 1.40.0, main's full run already fails Test Rust (`det_instrument_rewrite`), ORBIS Wasm, TESSELLA (6 IDs), ANAMNESIS seed, determinism (NVIDIA hash `ba4b97b6…` against the committed `4aaa5bf6…`), and ORBIS evidence (the self-hosted runner's tracked TIFFs are dirty, which skips every later NVIDIA gate).
+- **Git Bash mangles `rev:path` arguments that start with `.`** (`refs/x:.github/...` became a Windows path and `git show` returned nothing). Set `MSYS_NO_PATHCONV=1` for `git show`/`merge-file` scripting.
 
-The Clean Architecture organises code into concentric rings. The exact number of circles is flexible, but the dependency direction is not:
+## TERRA-DETERMINATA rewrite rerun (2026-10-02)
 
-1. **Entities:** Enterprise-wide critical business rules. Encapsulate the most stable rules and data structures, independent of operational details. Entities must be unaffected by UI, databases or frameworks.
-2. **Use Cases / Interactors:** Application-specific business rules that orchestrate entities. Use cases coordinate the flow of data to achieve application goals but do not know about external frameworks.
-3. **Interface Adapters:** Controllers, presenters and gateways that convert data between external forms (web requests, UIs, database records) and the internal models used by use cases and entities. They translate and format data but carry little logic.
-4. **Frameworks & Drivers:** The outermost ring containing UI code, database access, web servers, file systems and other infrastructure. It must be mostly glue code. Details in this ring depend on interfaces defined in the inner rings.
-
-Data that crosses boundaries must be simple, framework-agnostic structures (primitives or plain structs), not ORM types or framework-specific objects. Use interfaces and inversion to pass information both ways without reversing dependencies.
-
-### 5.4 Operational concerns
-
-* **Support use cases, operation, development and deployment:** Architecture is not solely about supporting features. It must also support operational arrangements (monolith vs processes vs distribution), independent team development and easy deployment. Partition the system so teams can act independently and deployments can happen soon after a build.
-* **Leave options open while balancing concerns:** Balancing use cases, operational scalability, development and deployment is hard. Always leave options open rather than binding to one pattern too early.
-
-### 5.5 Boundaries with third-party code and concurrency
-
-* **Isolate vendors:** Wrap vendor or third-party libraries behind thin adapters. Localise vendor-specific calls in a few places. Business logic, UI and concurrency concerns must not know about vendor APIs.
-* **Encapsulate concurrency:** Confine concurrency mechanisms to low-complexity modules that change rarely. Business logic must be thread- and process-agnostic.
-* **Separate creation and binding:** Object creation and binding must be separate from usage. At initialisation time, create concrete objects and bind them together on a need-to-know basis.
-* **Learn before integration:** Use learning tests to explore third-party APIs before integrating them. Write tests that call the library as you intend to use it and verify behaviour. Manage unknown or evolving APIs by defining your own interfaces and wrapping the real API behind adapters.
-* **Clear seams:** Boundaries are where change happens. Code at boundaries must be clearly separated and have tests that define and enforce behaviour. Minimise the number of places that touch third-party code.
-
-## 6. Safe refactoring practices
-
-### 6.1 General refactoring guidance
-
-* **Refactor in tiny steps:** Make a small structural change, run tests, commit or revert. Code must never stay broken for more than a couple of minutes.
-* **Always keep a working baseline:** Have tests or a harness that can validate each incremental change. Even small examples deserve repeatable checks.
-* **Extract small functions:** Continually extract well-named functions to clarify intent and remove duplication. Introduce intermediate data structures deliberately to clarify pipelines, phases and iterator chains.
-* **Separate computation from presentation:** Build a data-rich representation first, then have dedicated renderers for text, HTML, etc. Keep formatting and I/O separate from calculations.
-* **Move variation into polymorphism:** When type-conditionals proliferate, introduce strategy objects or polymorphic hierarchies instead of repeated `if`/`match` statements.
-* **Let refactoring reveal the domain model:** Use naming and extraction to surface domain concepts (e.g., “volume credits”, “amount”). Replace primitive obsession with domain types.
-* **Parallel change (expand/contract):** For public APIs or DB schemas, add new API/column, migrate callers/data, then remove the old one. Avoid all-at-once breaks.
-* **Shared ownership:** Within a domain, any team member must be able to refactor any module. Ownership is enforced via review, not file locks. Avoid long-lived feature branches in a refactoring-heavy codebase.
-* **Legacy code:** For untested legacy systems, create seams, add tests around those seams, and improve code gradually as you touch it.
-
-### 6.2 Refactoring must-nots
-
-* **Don’t break behaviour and call it refactoring:** If behaviour changes, it’s a feature or bug fix. Mixing behaviour changes with refactoring complicates reasoning and reviewing.
-* **Don’t refactor code you never touch:** Ugly but stable APIs you rarely change can stay ugly. Focus on the areas under active change.
-* **Don’t plan giant refactoring projects:** Big-bang redesigns are risky. Prefer incremental, opportunistic improvements embedded in normal work.
-* **Don’t add speculative flexibility:** Avoid extension points “just in case.” Extra indirection adds cognitive load. Add it only with a concrete need.
-* **Don’t rely on long-lived branches:** Long-lived branches make merges painful and discourage structural improvements.
-
-### 6.3 Code smells and heuristics
-
-Use code smells as heuristics for improvement, not rigid rules:
-
-* **Improve names relentlessly:** Rename functions, variables, fields and classes to make them clearer. Naming is a cheap, high-ROI refactoring.
-* **Remove duplication:** Use extraction (functions, methods, classes) to centralise logic. Even “almost the same” code can often be aligned and unified.
-* **Prefer small, focused functions:** Long, multi-concern functions are smells. Extract responsibilities into their own functions or classes.
-* **Shrink parameter lists:** Use `Preserve Whole Object` when multiple parameters come from the same object. Introduce parameter objects or combine functions into classes when several functions share the same parameter group.
-* **Encapsulate and limit globals:** Hide global state behind accessors or modules; minimise scope. Favour immutability when feasible.
-* **Separate queries from commands:** Queries return data and have no side effects; commands mutate state. Centralise writes via setters or commands.
-* **Address divergent change and shotgun surgery:** When a module changes for many reasons, split responsibilities (Extract Class, Split Phase, Move Function). When a small change requires edits across many modules, consolidate related behaviour.
-* **Upgrade data clumps and primitive obsession:** Replace groups of repeated fields with proper structs or classes. Replace bare primitives with domain objects (e.g., `Money`, `Coordinate`).
-* **Replace repeated switches with polymorphism:** Conditionally repeated logic belongs in polymorphic types or strategies.
-* **Prefer pipelines and iterators:** Use higher-order functions (`map`, `filter`, `reduce`) when they clarify intent better than manual loops.
-* **Remove lazy and speculative abstractions:** Inline tiny functions that add no value. Remove unused parameters, methods and extension points that never materialised.
-
-## 7. Final notes for forge3d agents
-
-As you contribute to `forge3d`, always align with the guidance above. A few final reminders specific to this project:
-
-* **Respect the Rust/Python boundary:** Core rendering and GPU interaction belongs in Rust; Python orchestrates and tests. Use PyO3 carefully to expose Rust functionality to Python without leaking implementation details.
-* **Manage GPU resources carefully:** Use RAII for resource acquisition and release. Allocate memory via VMA and stay within the 512 MiB host-visible budget. Avoid fragmentation and track memory usage.
-* **Maintain build compatibility:** Keep CMake (≥ 3.24), Cargo and Python build scripts consistent across supported platforms. Ensure CI runs successfully on `win_amd64`, `linux_x86_64` and `macos_universal2`.
-* **Update documentation and tests:** Any change in behaviour or API must be reflected in Sphinx docs and Python tests. Acceptance tests must remain green across all platforms.
-
-By adhering to these principles you will help keep the `forge3d` project robust, maintainable and adaptable to change. Continuous attention to cleanliness, design and architecture will enable you—and future agents—to carry out tasks confidently and effectively.
+- **Any shader change in `terrain_parts()` needs a determinism-lint rerun.** ORBIS (#141) added terrain WGSL without rerunning `FORGE3D_DET_REWRITE=1 cargo test det_instrument_rewrite --lib`, which left Test Rust red on every OS and hid the doctests and clippy behind it. Applying the rewrite also changes `PINNED_TERRAIN_SOURCE_HASH` (owner approval), and its spelling can break the source-text checks in `shader_sources::tests` (see the `det_rewrite.rs` header).
+- **Barriers can be byte-neutral, but prove it with bytes, not tolerances.** The golden gates allow SSIM 0.995 / mean abs 2.0, so a pass does not show identical pixels. Hash every rendered array from an unmodified-main wheel and the candidate wheel and compare them; the 2026-10-02 rerun matched exactly on the RTX 3070 (Vulkan).
+- **Three `test_determinism_hash.py` subprocess tests fail on an installed-wheel lane** (`FORGE3D_TEST_INSTALLED_WHEEL=1`): `test_determinism_probe_canary_is_repeatable`, `test_dupla_dd_demo_is_backend_pinned_and_byte_identical`, and `test_device_probe_reports_initialized_render_adapter` prepend the repo's `python/` to `PYTHONPATH`, which has no native extension, so they report `native_missing`. Treat them as environment failures and compare them with the baseline run.
+- **The pre-commit hook runs `cargo forge3d-clippy` with the shell's `CARGO_TARGET_DIR`.** When committing from a `.worktrees/` checkout, set `CARGO_TARGET_DIR` to the worktree's target dir for the commit, or the hook builds into the shared main target.

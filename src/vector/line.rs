@@ -4,9 +4,11 @@
 //! with smooth anti-aliasing via shader-based quad expansion.
 
 use crate::core::error::RenderError;
+use crate::core::resource_tracker::{
+    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
+};
 use crate::vector::api::PolylineDef;
 use crate::vector::layer::Layer;
-use wgpu::util::DeviceExt;
 
 // Re-export types from line_types module
 pub use super::line_types::{LineCap, LineInstance, LineJoin, LineUniform};
@@ -27,13 +29,13 @@ pub use super::line_helpers::calculate_line_joins;
 /// in the vertex shader, with anti-aliasing computed in the fragment shader.
 pub struct LineRenderer {
     render_pipeline: wgpu::RenderPipeline,
-    vertex_buffer: Option<wgpu::Buffer>,
-    uniform_buffer: wgpu::Buffer,
+    vertex_buffer: Option<TrackedBuffer>,
+    uniform_buffer: TrackedBuffer,
     bind_group: wgpu::BindGroup,
     vertex_capacity: usize,
     // Picking resources for object selection
     pick_pipeline: wgpu::RenderPipeline,
-    pick_uniform_buffer: wgpu::Buffer,
+    pick_uniform_buffer: TrackedBuffer,
     pick_bind_group: wgpu::BindGroup,
     // Weighted OIT pipeline (MRT) for transparency
     oit_pipeline: wgpu::RenderPipeline,
@@ -44,21 +46,39 @@ impl LineRenderer {
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
     ) -> Result<Self, RenderError> {
+        Self::new_with_sample_count(device, target_format, 1)
+    }
+
+    /// Construct the existing feathered-line pipeline with an explicit sample
+    /// count. Production callers keep the single-sample default; LIMES uses
+    /// four samples only in its numerical ablation.
+    pub(crate) fn new_with_sample_count(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> Result<Self, RenderError> {
+        if !matches!(sample_count, 1 | 4) {
+            return Err(RenderError::Upload(format!(
+                "LineRenderer sample_count must be 1 or 4, got {sample_count}"
+            )));
+        }
         // Load shader
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("line_aa.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
-                "../shaders/line_aa.wgsl"
-            ))),
-        });
+        let shader = crate::core::shader_registry::create_labeled_shader_module(
+            device,
+            "line_aa.wgsl",
+            include_str!("../shaders/line_aa.wgsl"),
+        );
 
         // Create uniform buffer
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vf.Vector.Line.Uniform"),
-            size: std::mem::size_of::<LineUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform_buffer = tracked_create_buffer(
+            device,
+            &wgpu::BufferDescriptor {
+                label: Some("vf.Vector.Line.Uniform"),
+                size: std::mem::size_of::<LineUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        )?;
 
         // Create bind group layout and bind group
         let bind_group_layout = create_uniform_bind_group_layout(device);
@@ -66,12 +86,17 @@ impl LineRenderer {
 
         // Create pipeline layout and render pipeline
         let pipeline_layout = create_pipeline_layout(device, &bind_group_layout);
-        let render_pipeline =
-            create_render_pipeline(device, &shader, &pipeline_layout, target_format);
+        let render_pipeline = create_render_pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            sample_count,
+        );
 
         // H5: Picking resources
         let pick_bind_group_layout = create_pick_bind_group_layout(device);
-        let pick_uniform_buffer = create_pick_uniform_buffer(device);
+        let pick_uniform_buffer = create_pick_uniform_buffer(device)?;
         let pick_bind_group = create_pick_bind_group(
             device,
             &pick_bind_group_layout,
@@ -143,6 +168,7 @@ impl LineRenderer {
     pub fn upload_lines(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         instances: &[LineInstance],
     ) -> Result<(), RenderError> {
         if instances.is_empty() {
@@ -152,40 +178,19 @@ impl LineRenderer {
         // Reallocate buffer if needed
         if instances.len() > self.vertex_capacity {
             let new_capacity = (instances.len() * 2).max(1024);
-            self.vertex_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vf.Vector.Line.InstanceBuffer"),
-                size: (new_capacity * std::mem::size_of::<LineInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            let mut initialized = vec![instances[0]; new_capacity];
+            initialized[..instances.len()].copy_from_slice(instances);
+            self.vertex_buffer = Some(tracked_create_buffer_init(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("vf.Vector.Line.InstanceBuffer"),
+                    contents: bytemuck::cast_slice(&initialized),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                },
+            )?);
             self.vertex_capacity = new_capacity;
-        }
-
-        // Upload instance data
-        if let Some(vertex_buffer) = &self.vertex_buffer {
-            let instance_data = bytemuck::cast_slice(instances);
-
-            // Use staging buffer for upload
-            let staging_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("vf.Vector.Line.StagingBuffer"),
-                contents: instance_data,
-                usage: wgpu::BufferUsages::COPY_SRC,
-            });
-
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vf.Vector.Line.Upload"),
-            });
-
-            encoder.copy_buffer_to_buffer(
-                &staging_buffer,
-                0,
-                vertex_buffer,
-                0,
-                instance_data.len() as u64,
-            );
-
-            // Note: In production, this command buffer should be submitted
-            // by the calling renderer, not here
+        } else if let Some(vertex_buffer) = &self.vertex_buffer {
+            queue.write_buffer(vertex_buffer, 0, bytemuck::cast_slice(instances));
         }
 
         Ok(())
@@ -220,6 +225,7 @@ impl LineRenderer {
             let pick_data: [u32; 4] = [base_pick_id, 0, 0, 0];
             queue.write_buffer(&self.pick_uniform_buffer, 0, bytemuck::bytes_of(&pick_data));
 
+            crate::core::shader_registry::record_shader_use("line_aa.wgsl");
             render_pass.set_pipeline(&self.pick_pipeline);
             render_pass.set_bind_group(0, &self.pick_bind_group, &[]);
             render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
@@ -230,6 +236,43 @@ impl LineRenderer {
 
     /// H4: Render using weighted OIT MRT. Render pass must be created with color attachments
     /// matching Rgba16Float and R16Float targets.
+    pub fn prepare_oit(
+        &self,
+        queue: &wgpu::Queue,
+        transform: &[[f32; 4]; 4],
+        viewport_size: [f32; 2],
+        cap_style: LineCap,
+        join_style: LineJoin,
+        miter_limit: f32,
+    ) {
+        let uniform = LineUniform {
+            transform: *transform,
+            stroke_color: [1.0, 1.0, 1.0, 1.0],
+            stroke_width: 1.0,
+            _pad0: 0.0,
+            viewport_size,
+            miter_limit,
+            cap_style: cap_style as u32,
+            join_style: join_style as u32,
+            _pad1: [0.0; 5],
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniform]));
+    }
+
+    pub fn render_oit_prepared<'pass>(
+        &'pass self,
+        render_pass: &mut wgpu::RenderPass<'pass>,
+        instance_count: u32,
+    ) {
+        if let Some(vertex_buffer) = &self.vertex_buffer {
+            crate::core::shader_registry::record_shader_use("line_aa.wgsl");
+            render_pass.set_pipeline(&self.oit_pipeline);
+            render_pass.set_bind_group(0, &self.bind_group, &[]);
+            render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            render_pass.draw(0..4, 0..instance_count);
+        }
+    }
+
     pub fn render_oit<'pass>(
         &'pass self,
         render_pass: &mut wgpu::RenderPass<'pass>,
@@ -241,25 +284,15 @@ impl LineRenderer {
         join_style: LineJoin,
         miter_limit: f32,
     ) -> Result<(), RenderError> {
-        if let Some(vertex_buffer) = &self.vertex_buffer {
-            let uniform = LineUniform {
-                transform: *transform,
-                stroke_color: [1.0, 1.0, 1.0, 1.0],
-                stroke_width: 1.0,
-                _pad0: 0.0,
-                viewport_size,
-                miter_limit,
-                cap_style: cap_style as u32,
-                join_style: join_style as u32,
-                _pad1: [0.0; 5],
-            };
-            queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniform]));
-
-            render_pass.set_pipeline(&self.oit_pipeline);
-            render_pass.set_bind_group(0, &self.bind_group, &[]);
-            render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-            render_pass.draw(0..4, 0..instance_count);
-        }
+        self.prepare_oit(
+            queue,
+            transform,
+            viewport_size,
+            cap_style,
+            join_style,
+            miter_limit,
+        );
+        self.render_oit_prepared(render_pass, instance_count);
         Ok(())
     }
 
@@ -292,6 +325,7 @@ impl LineRenderer {
             queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniform]));
 
             // Set pipeline and resources
+            crate::core::shader_registry::record_shader_use("line_aa.wgsl");
             render_pass.set_pipeline(&self.render_pipeline);
             render_pass.set_bind_group(0, &self.bind_group, &[]);
             render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));

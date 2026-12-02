@@ -1,230 +1,251 @@
 // src/viewer/terrain/shader_pbr.rs
 // Enhanced PBR-like shader for terrain rendering with better lighting
 
-pub const TERRAIN_PBR_SHADER: &str = r#"
-// Terrain PBR Viewer Shader
-// Enhanced lighting with Blinn-Phong, soft shadows, and improved materials
+pub const TERRAIN_PBR_SHADER: &str = concat!(
+    include_str!("../../shaders/includes/determinism.wgsl"),
+    "\n",
+    include_str!("../../shaders/includes/shadow_moments.wgsl"),
+    "\n",
+    include_str!("../../shaders/includes/rgba_source_over.wgsl"),
+    "\n",
+    include_str!("../../shaders/includes/rgba_composite.wgsl"),
+    "\n",
+    include_str!("shader_pbr/masked_grid.wgsl"),
+    include_str!("shader_pbr/terrain_pbr.wgsl")
+);
 
-struct Uniforms {
-    view_proj: mat4x4<f32>,
-    sun_dir: vec4<f32>,
-    terrain_params: vec4<f32>,  // min_h, h_range, terrain_width, z_scale
-    lighting: vec4<f32>,        // sun_intensity, ambient, shadow_intensity, water_level
-    background: vec4<f32>,      // r, g, b, _
-    water_color: vec4<f32>,     // r, g, b, _
-    // PBR params
-    pbr_params: vec4<f32>,      // exposure, normal_strength, ibl_intensity, _
-    camera_pos: vec4<f32>,      // camera world position
-};
+pub(crate) fn default_viewer_pcss_technique_params() -> [f32; 4] {
+    [
+        crate::shadows::DEFAULT_PCSS_BLOCKER_RADIUS_TEXELS,
+        crate::shadows::DEFAULT_PCSS_FILTER_RADIUS_TEXELS,
+        0.0005,
+        crate::shadows::DEFAULT_PCSS_LIGHT_SIZE,
+    ]
+}
 
-@group(0) @binding(0) var<uniform> u: Uniforms;
-@group(0) @binding(1) var heightmap: texture_2d<f32>;
-@group(0) @binding(2) var height_sampler: sampler;
-@group(0) @binding(3) var height_ao_tex: texture_2d<f32>;
-@group(0) @binding(4) var sun_vis_tex: texture_2d<f32>;
+const SMOOTH_NORMALS_LINE: &str = "const SMOOTH_NORMALS: bool = false;";
+const RIDGE_GAIN_LINE: &str = "const RIDGE_GAIN: f32 = 1.0;";
 
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) raw_height: f32,
-};
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| matches!(v.trim(), "1" | "true" | "on"))
+        .unwrap_or(false)
+}
 
+fn env_ridge_gain() -> Option<f32> {
+    std::env::var("FORGE3D_TERRAIN_RIDGE_GAIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|g| g.is_finite() && *g >= 0.0)
+}
+
+/// The terrain shader with its load-time switches applied.
+///
+/// `FORGE3D_TERRAIN_SMOOTH_NORMALS=1` blends per-texel normals bilinearly
+/// (smooth shading; no per-texel streaks up steep walls).
+/// `FORGE3D_TERRAIN_RIDGE_GAIN=<f32>` scales the screen-space ridge term in the
+/// preserve-colours path (0 disables it). Unset, the source is unchanged.
+pub fn terrain_pbr_shader_source() -> std::borrow::Cow<'static, str> {
+    apply_switches(env_flag("FORGE3D_TERRAIN_SMOOTH_NORMALS"), env_ridge_gain())
+}
+
+fn apply_switches(smooth: bool, ridge: Option<f32>) -> std::borrow::Cow<'static, str> {
+    if !smooth && ridge.is_none() {
+        return std::borrow::Cow::Borrowed(TERRAIN_PBR_SHADER);
+    }
+    let mut src = TERRAIN_PBR_SHADER.to_string();
+    if smooth {
+        src = src.replacen(SMOOTH_NORMALS_LINE, "const SMOOTH_NORMALS: bool = true;", 1);
+    }
+    if let Some(gain) = ridge {
+        src = src.replacen(
+            RIDGE_GAIN_LINE,
+            &format!("const RIDGE_GAIN: f32 = {gain:?};"),
+            1,
+        );
+    }
+    std::borrow::Cow::Owned(src)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate(src: &str) {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(src)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(src)));
+    }
+
+    #[test]
+    fn viewer_shader_has_valid_blocker_dependent_pcss_dispatch() {
+        validate(TERRAIN_PBR_SHADER);
+
+        assert!(TERRAIN_PBR_SHADER.contains("if (technique == 2u)"));
+        assert!(TERRAIN_PBR_SHADER.contains("pcss_blocker_search("));
+        assert!(TERRAIN_PBR_SHADER.contains("avg_blocker_depth"));
+        assert!(TERRAIN_PBR_SHADER.contains("csm_uniforms.technique_params.w"));
+    }
+
+    #[test]
+    fn viewer_uploads_nonzero_pcss_defaults() {
+        assert_eq!(
+            default_viewer_pcss_technique_params(),
+            [6.0, 4.0, 0.0005, 1.0]
+        );
+    }
+
+    #[test]
+    fn switch_lines_exist_once() {
+        for line in [SMOOTH_NORMALS_LINE, RIDGE_GAIN_LINE] {
+            assert_eq!(TERRAIN_PBR_SHADER.matches(line).count(), 1, "{line}");
+        }
+    }
+
+    #[test]
+    fn switches_off_leave_shader_unchanged() {
+        assert!(matches!(
+            apply_switches(false, None),
+            std::borrow::Cow::Borrowed(s) if s == TERRAIN_PBR_SHADER
+        ));
+    }
+
+    #[test]
+    fn switched_shader_is_valid() {
+        let src = apply_switches(true, Some(0.0));
+        assert!(src.contains("const SMOOTH_NORMALS: bool = true;"));
+        assert!(src.contains("const RIDGE_GAIN: f32 = 0.0;"));
+        validate(&src);
+    }
+
+    #[test]
+    fn viewer_shared_rgba_over_on_gpu() {
+        use crate::core::resource_tracker::tracked_create_texture;
+        use crate::core::shader_registry::try_create_render_pipeline_scoped;
+        use crate::core::texture_readback::read_texture_sync;
+        let gpu = crate::core::gpu::try_ctx().expect("ALPHA shader probe needs a GPU");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let src = format!(
+            "{TERRAIN_PBR_SHADER}\n{}",
+            r#"
 @vertex
-fn vs_main(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> VertexOutput {
-    let dims = textureDimensions(heightmap);
-    let max_texel = vec2<i32>(i32(dims.x) - 1, i32(dims.y) - 1);
-    let texel = clamp(
-        vec2<i32>(i32(uv.x * f32(dims.x)), i32(uv.y * f32(dims.y))),
-        vec2<i32>(0, 0),
-        max_texel
-    );
-    let h = textureLoad(heightmap, texel, 0).r;
-    
-    let min_h = u.terrain_params.x;
-    let terrain_width = u.terrain_params.z;
-    let z_scale = u.terrain_params.w;
-    
-    let world_y = (h - min_h) * z_scale;
-    
-    let world_x = uv.x * terrain_width;
-    let world_z = uv.y * terrain_width;
-    
-    var out: VertexOutput;
-    out.world_pos = vec3<f32>(world_x, world_y, world_z);
-    out.position = u.view_proj * vec4<f32>(out.world_pos, 1.0);
-    out.uv = uv;
-    out.raw_height = h;
-    return out;
+fn alpha_probe_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    var vertices = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return vec4<f32>(vertices[i], 0.0, 1.0);
 }
 
-// Improved normal calculation from height gradient
-fn compute_normal(world_pos: vec3<f32>) -> vec3<f32> {
-    let dx = dpdx(world_pos);
-    let dy = dpdy(world_pos);
-    var n = normalize(cross(dy, dx));
-    // Amplify normal detail based on pbr_params.y (normal_strength)
-    let strength = u.pbr_params.y;
-    n.x *= strength;
-    n.z *= strength;
-    return normalize(n);
-}
-
-// Blinn-Phong specular
-fn blinn_phong_specular(normal: vec3<f32>, light_dir: vec3<f32>, view_dir: vec3<f32>, shininess: f32) -> f32 {
-    let half_dir = normalize(light_dir + view_dir);
-    let spec = pow(max(dot(normal, half_dir), 0.0), shininess);
-    return spec;
-}
-
-// Soft shadow approximation based on normal and light direction
-fn soft_shadow_factor(normal: vec3<f32>, light_dir: vec3<f32>) -> f32 {
-    let ndotl = dot(normal, light_dir);
-    // Smooth transition from lit to shadow
-    let shadow = smoothstep(-0.1, 0.3, ndotl);
-    return shadow;
-}
-
-// Height-based material (PBR-like with roughness variation)
-fn get_material(h_norm: f32, slope: f32) -> vec4<f32> {
-    // albedo.rgb, roughness
-    var albedo: vec3<f32>;
-    var roughness: f32;
-    
-    // Vegetation (low elevation, gentle slopes)
-    if h_norm < 0.25 && slope < 0.5 {
-        albedo = vec3<f32>(0.15, 0.35, 0.12); // Dark green grass
-        roughness = 0.85;
-    }
-    // Grass to rock transition
-    else if h_norm < 0.4 {
-        let t = (h_norm - 0.25) / 0.15;
-        albedo = mix(vec3<f32>(0.2, 0.4, 0.15), vec3<f32>(0.4, 0.35, 0.3), t);
-        roughness = mix(0.8, 0.7, t);
-    }
-    // Rocky terrain (mid elevation or steep slopes)
-    else if h_norm < 0.7 || slope > 0.6 {
-        albedo = vec3<f32>(0.45, 0.4, 0.35); // Gray-brown rock
-        roughness = 0.6;
-    }
-    // Snow/ice (high elevation)
-    else {
-        let snow_factor = smoothstep(0.7, 0.85, h_norm);
-        albedo = mix(vec3<f32>(0.5, 0.45, 0.4), vec3<f32>(0.95, 0.95, 0.98), snow_factor);
-        roughness = mix(0.5, 0.3, snow_factor); // Snow is slightly glossy
-    }
-    
-    // Add slope-based rock exposure
-    if slope > 0.4 && h_norm < 0.8 {
-        let rock_blend = smoothstep(0.4, 0.7, slope);
-        albedo = mix(albedo, vec3<f32>(0.4, 0.38, 0.35), rock_blend * 0.6);
-        roughness = mix(roughness, 0.65, rock_blend);
-    }
-    
-    return vec4<f32>(albedo, roughness);
-}
-
-// ACES tonemapping
-fn aces_tonemap(color: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
-}
-
-// Sky gradient for ambient
-fn sky_ambient(normal: vec3<f32>) -> vec3<f32> {
-    let sky_color = vec3<f32>(0.4, 0.6, 0.9);
-    let ground_color = vec3<f32>(0.15, 0.1, 0.08);
-    let sky_factor = normal.y * 0.5 + 0.5;
-    return mix(ground_color, sky_color, sky_factor);
+fn alpha_probe_pixel(i: u32) -> vec4<f32> {
+    let state = i * 747796405u + 2891336453u;
+    let bits = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    let rgba = vec4<f32>(vec4<u32>(bits, bits >> 8u, bits >> 16u, bits >> 24u) & vec4<u32>(255u)) / 255.0;
+    return vec4<f32>(rgba.rgb * rgba.a, rgba.a);
 }
 
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let sun_intensity = u.lighting.x;
-    let ambient_strength = u.lighting.y;
-    let shadow_strength = u.lighting.z;
-    let water_level = u.lighting.w;
-    let exposure = u.pbr_params.x;
-    let ibl_intensity = u.pbr_params.z;
-    
-    // Check if below water level
-    let is_water = in.raw_height < water_level;
-    
-    // Normalized height for material selection
-    let h_norm = clamp((in.raw_height - u.terrain_params.x) / max(u.terrain_params.y, 1.0), 0.0, 1.0);
-    
-    // Compute surface normal
-    let normal = compute_normal(in.world_pos);
-    
-    // Slope for material blending (0 = flat, 1 = vertical)
-    let slope = 1.0 - abs(normal.y);
-    
-    // Get material properties
-    let material = get_material(h_norm, slope);
-    var albedo = material.rgb;
-    let roughness = material.a;
-    
-    // Water handling
-    if is_water {
-        albedo = u.water_color.rgb;
+fn alpha_probe_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let black = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    let white = vec4<f32>(1.0);
+    let half_white = vec4<f32>(0.5);
+    if pos.x < 1.0 { return rgba_over(half_white, black); }
+    if pos.x < 2.0 { return rgba_over(half_white, white); }
+    // One over has three operations. Propagating the inner error through
+    // either grouping gives a combined bound of 15 binary32 unit roundoffs.
+    var max_error = 0.0;
+    for (var i = 0u; i < 256u; i += 1u) {
+        let a = alpha_probe_pixel(i * 3u);
+        let b = alpha_probe_pixel(i * 3u + 1u);
+        let c = alpha_probe_pixel(i * 3u + 2u);
+        let e = abs(rgba_over(a, rgba_over(b, c)) - rgba_over(rgba_over(a, b), c));
+        max_error = max(max_error, max(max(e.x, e.y), max(e.z, e.w)));
     }
-    
-    // Sun lighting
-    let sun_dir = normalize(u.sun_dir.xyz);
-    let ndotl = max(dot(normal, sun_dir), 0.0);
-    
-    // Sample heightfield AO (use textureLoad for R32Float)
-    let ao_dims = textureDimensions(height_ao_tex, 0);
-    let ao_pixel = vec2<i32>(in.uv * vec2<f32>(ao_dims));
-    let ao_clamped = clamp(ao_pixel, vec2<i32>(0), vec2<i32>(ao_dims) - vec2<i32>(1));
-    let height_ao = textureLoad(height_ao_tex, ao_clamped, 0).r;
-    
-    // Sample sun visibility (use textureLoad for R32Float)
-    let sv_dims = textureDimensions(sun_vis_tex, 0);
-    let sv_pixel = vec2<i32>(in.uv * vec2<f32>(sv_dims));
-    let sv_clamped = clamp(sv_pixel, vec2<i32>(0), vec2<i32>(sv_dims) - vec2<i32>(1));
-    let sun_vis = textureLoad(sun_vis_tex, sv_clamped, 0).r;
-    
-    // Soft shadow
-    let shadow = soft_shadow_factor(normal, sun_dir);
-    // Combine soft shadow with sun visibility (multiplicative)
-    let shadow_term = mix(1.0, shadow * sun_vis, shadow_strength);
-    
-    // View direction (approximate from camera_pos or use fragment position)
-    let view_dir = normalize(u.camera_pos.xyz - in.world_pos);
-    
-    // Diffuse lighting
-    let sun_color = vec3<f32>(1.0, 0.95, 0.85); // Warm sunlight
-    let diffuse = albedo * sun_color * ndotl * sun_intensity * shadow_term;
-    
-    // Specular (Blinn-Phong)
-    let shininess = mix(8.0, 64.0, 1.0 - roughness);
-    var specular = blinn_phong_specular(normal, sun_dir, view_dir, shininess);
-    specular *= sun_intensity * shadow_term * (1.0 - roughness) * 0.3;
-    
-    // Water specular boost
-    if is_water {
-        specular = blinn_phong_specular(vec3<f32>(0.0, 1.0, 0.0), sun_dir, view_dir, 128.0);
-        specular *= sun_intensity * 0.8;
-    }
-    
-    // Ambient/IBL approximation - modulated by heightfield AO
-    let ambient_color = sky_ambient(normal) * albedo * ambient_strength * ibl_intensity * height_ao;
-    
-    // Combine lighting
-    var color = diffuse + vec3<f32>(specular) + ambient_color;
-    
-    // Apply exposure and tonemapping
-    color = color * exposure;
-    color = aces_tonemap(color);
-    
-    // Gamma correction (linear to sRGB)
-    color = pow(color, vec3<f32>(1.0 / 2.2));
-    
-    return vec4<f32>(color, 1.0);
+    return select(black, white, max_error <= 15.0 * 0.00000011920928955078125 / 2.0);
 }
-"#;
+"#
+        );
+        validate(&src);
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("alpha.viewer.probe"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+        let pipeline = try_create_render_pipeline_scoped(
+            &gpu.device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("alpha.viewer.probe"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: "alpha_probe_vs",
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: "alpha_probe_fs",
+                    targets: &[Some(format.into())],
+                }),
+                multiview: None,
+            },
+        )
+        .expect("ALPHA viewer probe pipeline must validate");
+        let texture = tracked_create_texture(
+            &gpu.device,
+            &wgpu::TextureDescriptor {
+                label: Some("alpha.viewer.probe"),
+                size: wgpu::Extent3d {
+                    width: 3,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            },
+        )
+        .unwrap();
+        let view = texture.create_view(&Default::default());
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        let bytes = read_texture_sync(
+            &gpu.device,
+            &gpu.queue,
+            &texture,
+            3,
+            1,
+            format,
+            "alpha.viewer.probe",
+        )
+        .unwrap();
+        assert_eq!(
+            bytes,
+            [188, 188, 188, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+        );
+    }
+}

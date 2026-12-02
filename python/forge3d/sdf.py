@@ -3,18 +3,42 @@
 # Provides high-level interface for creating and rendering SDF scenes
 
 import numpy as np
-from typing import Tuple, List, Optional, Union, Dict, Any
+from typing import Tuple, List, Optional, Dict, Any
 from enum import Enum
 import warnings
 import os
 
-try:
-    # Use the actual native extension module name
-    from . import _forge3d as forge3d_native  # Rust extension module
-    NATIVE_AVAILABLE = True
-except Exception:
-    NATIVE_AVAILABLE = False
+from ._native import get_native_module as _get_native_module
+from ._native import get_native_symbol as _get_native_symbol
+from ._native import require_native_module as _require_native_module
+
+
+def __getattr__(name):
+    """Keep legacy native attributes importable while resolving them live."""
+    if name == "__all__":
+        native_exports = ["forge3d_native"] if _get_native_module() is not None else []
+        return _SDF_EXPORTS + native_exports
+    if name == "NATIVE_AVAILABLE":
+        return _get_native_module() is not None
+    if name == "forge3d_native":
+        native = _get_native_module()
+        if native is not None:
+            return native
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if _get_native_module() is None:
     warnings.warn("Native SDF module not available, using fallback implementation")
+    try:
+        from . import _degradation as _degradation_sink
+
+        _degradation_sink.record(
+            "cpu_fallback",
+            "sdf",
+            "native SDF module unavailable; pure-Python evaluation",
+        )
+    except Exception:
+        pass
 
 # Opt-in to native SDF via env var; default to CPU fallback for broader compatibility
 USE_NATIVE_SDF = os.environ.get("F3D_USE_NATIVE_SDF", "0") == "1"
@@ -260,10 +284,45 @@ class SdfScene:
             elif op['operation'] == CsgOperation.INTERSECTION:
                 result_dist = max(left_dist, right_dist)
                 result_mat = left_mat if left_dist > right_dist else right_mat
+            elif op['operation'] == CsgOperation.SMOOTH_UNION:
+                smoothing = float(op['smoothing'])
+                if smoothing <= 0.0:
+                    result_dist = min(left_dist, right_dist)
+                    result_mat = left_mat if left_dist < right_dist else right_mat
+                else:
+                    blend = float(np.clip(
+                        0.5 + 0.5 * (right_dist - left_dist) / smoothing,
+                        0.0,
+                        1.0,
+                    ))
+                    result_dist = (
+                        right_dist * (1.0 - blend)
+                        + left_dist * blend
+                        - smoothing * blend * (1.0 - blend)
+                    )
+                    result_mat = left_mat if blend >= 0.5 else right_mat
+            elif op['operation'] in {
+                CsgOperation.SMOOTH_INTERSECTION,
+                CsgOperation.SMOOTH_SUBTRACTION,
+            }:
+                smoothing = float(op['smoothing'])
+                rhs = -right_dist if op['operation'] == CsgOperation.SMOOTH_SUBTRACTION else right_dist
+                if smoothing <= 0.0:
+                    result_dist = max(left_dist, rhs)
+                else:
+                    blend = float(np.clip(
+                        0.5 - 0.5 * (rhs - left_dist) / smoothing,
+                        0.0,
+                        1.0,
+                    ))
+                    result_dist = (
+                        rhs * (1.0 - blend)
+                        + left_dist * blend
+                        + smoothing * blend * (1.0 - blend)
+                    )
+                result_mat = left_mat if result_dist == left_dist else op['material_id']
             else:
-                # Default to union for unsupported operations
-                result_dist = min(left_dist, right_dist)
-                result_mat = left_mat if left_dist < right_dist else right_mat
+                raise ValueError(f"unsupported CSG operation: {op['operation']!r}")
 
             results[op_id] = (result_dist, result_mat)
 
@@ -402,7 +461,14 @@ class HybridRenderer:
         self.camera_right = right
         self.camera_up = up
 
-    def render_sdf_scene(self, scene: SdfScene, spheres: Optional[List] = None) -> np.ndarray:
+    def render_sdf_scene(
+        self,
+        scene: SdfScene,
+        spheres: Optional[List] = None,
+        *,
+        certificate: bool | str | os.PathLike[str] = False,
+        cache: str | os.PathLike[str] | None = None,
+    ) -> np.ndarray:
         """
         Render an SDF scene to RGBA8 image
 
@@ -413,28 +479,138 @@ class HybridRenderer:
         Returns:
             RGBA8 image as numpy array with shape (height, width, 4)
         """
-        if USE_NATIVE_SDF and NATIVE_AVAILABLE and hasattr(forge3d_native, 'hybrid_render'):
-            # Use native implementation if available
+        from ._cache_policy import report_cache_bypass
+        report_cache_bypass(cache, "sdf.render_sdf_scene")
+        from . import _degradation
+        from . import certificate as _certificate
+
+        if USE_NATIVE_SDF and _get_native_symbol("hybrid_render") is not None:
             try:
-                return self._render_native(scene, spheres or [])
+                with _certificate._render_capture(
+                    "python.sdf.render", "sdf.native_cpu", draw_calls=1
+                ):
+                    image = self._render_native(scene, spheres or [])
             except Exception as e:
                 warnings.warn(f"Native rendering failed: {e}, falling back to CPU")
+            else:
+                if certificate:
+                    _certificate._emit_current_render_certificate(certificate)
+                return image
 
-        # CPU fallback implementation
-        return self._render_cpu_fallback(scene, spheres or [])
+        # CPU fallback implementation. Capture at the point the fallback is
+        # actually selected so imports and unused renderer objects cannot leak
+        # a degradation into an unrelated certificate.
+        with _certificate._render_capture(
+            "python.sdf.render", "sdf.python_cpu", draw_calls=1
+        ):
+            _degradation.record(
+                "cpu_fallback",
+                "sdf.render",
+                "native SDF rendering unavailable or failed; pure-Python raymarching used",
+            )
+            image = self._render_cpu_fallback(scene, spheres or [])
+        if certificate:
+            _certificate._emit_current_render_certificate(certificate)
+        return image
 
     def _render_native(self, scene: SdfScene, spheres: List) -> np.ndarray:
         """Render using native Rust implementation"""
-        # Call into the native placeholder implementation provided by the Rust module
-        # The function returns an (H, W, 4) uint8 numpy array
+        del spheres
+        forge3d_native = _require_native_module()
+        builder = forge3d_native.SdfSceneBuilder()
+        node_handles: Dict[int, int] = {}
+
+        for index, primitive in enumerate(scene.primitives):
+            center = tuple(float(value) for value in primitive.center)
+            material_id = int(primitive.material_id)
+            if primitive.primitive_type == SdfPrimitiveType.SPHERE:
+                node = builder.add_sphere(center, float(primitive.params['radius']), material_id)
+            elif primitive.primitive_type == SdfPrimitiveType.BOX:
+                node = builder.add_box(
+                    center,
+                    tuple(float(value) for value in primitive.params['extents']),
+                    material_id,
+                )
+            elif primitive.primitive_type == SdfPrimitiveType.CYLINDER:
+                node = builder.add_cylinder(
+                    center,
+                    float(primitive.params['radius']),
+                    float(primitive.params['height']),
+                    material_id,
+                )
+            elif primitive.primitive_type == SdfPrimitiveType.PLANE:
+                node = builder.add_plane(
+                    tuple(float(value) for value in primitive.params['normal']),
+                    float(primitive.params['distance']),
+                    material_id,
+                )
+            elif primitive.primitive_type == SdfPrimitiveType.TORUS:
+                node = builder.add_torus(
+                    center,
+                    float(primitive.params['major_radius']),
+                    float(primitive.params['minor_radius']),
+                    material_id,
+                )
+            elif primitive.primitive_type == SdfPrimitiveType.CAPSULE:
+                node = builder.add_capsule(
+                    tuple(float(value) for value in primitive.params['point_a']),
+                    tuple(float(value) for value in primitive.params['point_b']),
+                    float(primitive.params['radius']),
+                    material_id,
+                )
+            else:
+                raise ValueError(f"unsupported SDF primitive: {primitive.primitive_type!r}")
+            node_handles[index] = int(node)
+
+        primitive_count = len(scene.primitives)
+        for index, operation in enumerate(scene.operations):
+            try:
+                left = node_handles[int(operation['left'])]
+                right = node_handles[int(operation['right'])]
+            except KeyError as exc:
+                raise ValueError(f"CSG operation references unknown node {exc.args[0]}") from exc
+            material_id = int(operation['material_id'])
+            kind = operation['operation']
+            if kind == CsgOperation.UNION:
+                node = builder.union(left, right, material_id)
+            elif kind == CsgOperation.INTERSECTION:
+                node = builder.intersect(left, right, material_id)
+            elif kind == CsgOperation.SUBTRACTION:
+                node = builder.subtract(left, right, material_id)
+            elif kind == CsgOperation.SMOOTH_UNION:
+                node = builder.smooth_union(
+                    left, right, float(operation['smoothing']), material_id
+                )
+            elif kind == CsgOperation.SMOOTH_INTERSECTION:
+                node = builder.smooth_intersection(
+                    left, right, float(operation['smoothing']), material_id
+                )
+            elif kind == CsgOperation.SMOOTH_SUBTRACTION:
+                node = builder.smooth_subtraction(
+                    left, right, float(operation['smoothing']), material_id
+                )
+            else:
+                raise ValueError(f"unsupported CSG operation: {kind!r}")
+            node_handles[primitive_count + index] = int(node)
+
+        native_scene = builder.build()
+        camera = {
+            "origin": tuple(float(value) for value in self.camera_origin),
+            "target": tuple(float(value) for value in self.camera_target),
+            "up": tuple(float(value) for value in self.camera_up),
+            "fov_degrees": float(self.fov_degrees),
+        }
         try:
-            return forge3d_native.hybrid_render(int(self.width), int(self.height), None, None)  # type: ignore[attr-defined]
+            return forge3d_native.hybrid_render(  # type: ignore[attr-defined]
+                int(self.width), int(self.height), native_scene, camera
+            )
         except Exception as e:
             # Surface a clear error so the caller can fall back to CPU path
             raise RuntimeError(f"native hybrid_render failed: {e}")
 
     def _render_cpu_fallback(self, scene: SdfScene, spheres: List) -> np.ndarray:
         """CPU fallback raymarching implementation"""
+        del spheres
         image = np.zeros((self.height, self.width, 4), dtype=np.uint8)
 
         # Simple CPU raymarching
@@ -460,10 +636,9 @@ class HybridRenderer:
                 max_steps = 64
                 min_distance = 0.001
 
-                hit = False
                 color = np.array([0.6, 0.7, 0.9])  # Sky color
 
-                for step in range(max_steps):
+                for _ in range(max_steps):
                     if t >= max_t:
                         break
 
@@ -472,7 +647,6 @@ class HybridRenderer:
 
                     if distance < min_distance:
                         # Hit!
-                        hit = True
                         # Simple material colors
                         if material_id == 1:
                             color = np.array([0.8, 0.2, 0.2])  # Red
@@ -527,16 +701,27 @@ def create_simple_scene() -> SdfScene:
     builder, box_idx = builder.add_box((2, 0, 0), (0.8, 0.8, 0.8), 2)
 
     # Union them
-    builder, union_idx = builder.union(sphere_idx, box_idx)
+    builder, _ = builder.union(sphere_idx, box_idx)
 
     return builder.build()
 
 
-def render_simple_scene(width: int = 512, height: int = 512) -> np.ndarray:
+def render_simple_scene(
+    width: int = 512,
+    height: int = 512,
+    *,
+    certificate: bool | str | os.PathLike[str] = False,
+    cache: str | os.PathLike[str] | None = None,
+) -> np.ndarray:
     """Render a simple test scene"""
     scene = create_simple_scene()
     renderer = HybridRenderer(width, height)
-    return renderer.render_sdf_scene(scene)
+    return renderer.render_sdf_scene(scene, certificate=certificate, cache=cache)
+
+
+# Preserve wildcard imports of the legacy availability flag. Native helpers
+# remain private; __getattr__ selects the native alias at the time of import.
+_SDF_EXPORTS = [name for name in globals() if not name.startswith("_")] + ["NATIVE_AVAILABLE"]
 
 
 # Example usage

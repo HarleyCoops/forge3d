@@ -4,20 +4,21 @@
 # RELEVANT FILES:docs/index.rst,pyproject.toml,CMakeLists.txt,CHANGELOG.md
 # Configuration file for the Sphinx documentation builder.
 
-import sys
 import os
+import re
+import sys
 
 # Add Python source to path for autodoc
 sys.path.insert(0, os.path.abspath('../python'))
 
 project = 'forge3d'
-copyright = '2025, forge3d contributors'
 author = 'forge3d contributors'
-
-# The short X.Y version
-version = '1.2.0'
-# The full version, including alpha/beta/rc tags
-release = '1.2.0'
+_pyproject_path = os.path.join(os.path.dirname(__file__), '..', 'pyproject.toml')
+with open(_pyproject_path, encoding='utf-8') as _f:
+    _match = re.search(r'^version\s*=\s*"(.+?)"', _f.read(), re.MULTILINE)
+    version = _match.group(1) if _match else 'unknown'
+release = version
+copyright = '2025-2026, forge3d contributors'
 
 # Add any Sphinx extension module names here, as strings.
 extensions = [
@@ -33,8 +34,8 @@ extensions = [
 
 # Source file suffixes
 source_suffix = {
-    '.rst': None,
-    '.md': None,
+    '.rst': 'restructuredtext',
+    '.md': 'markdown',
 }
 
 # Napoleon settings for Google/NumPy docstring styles
@@ -55,6 +56,7 @@ autodoc_default_options = {
 # Autosummary settings
 autosummary_generate = True
 autosummary_imported_members = True
+autodoc_typehints = 'none'
 
 # Intersphinx mapping for cross-referencing external libraries
 intersphinx_mapping = {
@@ -64,7 +66,7 @@ intersphinx_mapping = {
 }
 
 # Todo extension settings
-todo_include_todos = True
+todo_include_todos = False
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates']
@@ -72,20 +74,11 @@ templates_path = ['_templates']
 # List of patterns, relative to source directory, that match files and
 # directories to ignore when looking for source files.
 exclude_patterns = [
-    '_build', 
-    'Thumbs.db', 
+    '_build',
+    'Thumbs.db',
     '.DS_Store',
     '**/*.pyc',
     '__pycache__',
-    'task.xml',
-    'task-gpt.txt',
-    'PLAN.json',
-    'REPORT.md',
-    'QUESTIONS.md',
-    'CLAUDE_UPDATE_REPORT.md',
-    # Prefer Markdown versions of these docs
-    'interop_zero_copy.rst',
-    'memory_budget.rst',
 ]
 
 # The theme to use for HTML and HTML Help pages.
@@ -113,16 +106,22 @@ else:
 # HTML output options
 html_title = 'forge3d Documentation'
 html_short_title = 'forge3d'
+# Use a repo-hosted default so canonical links stay valid until a custom domain
+# is configured again; allow CI to override for forks or future domain moves.
+html_baseurl = os.environ.get(
+    'FORGE3D_DOCS_BASE_URL',
+    'https://milos-agathon.github.io/forge3d/',
+).rstrip('/') + '/'
 # Guard logo and favicon to avoid warnings when assets are missing.
-_LOGO = os.path.join(_HERE, 'assets', 'logo-forge3d.png')
+_LOGO = os.path.join(_HERE, 'assets', 'logo', 'forge3d_dark.svg')
 _FAVICON = os.path.join(_HERE, 'assets', 'favicon.ico')
-html_logo = 'assets/logo-forge3d.png' if os.path.exists(_LOGO) else None
+html_logo = 'assets/logo/forge3d_dark.svg' if os.path.exists(_LOGO) else None
 html_favicon = 'assets/favicon.ico' if os.path.exists(_FAVICON) else None
 
 # HTML context
 html_context = {
     'display_github': True,
-    'github_user': 'forge3d',
+    'github_user': 'milos-agathon',
     'github_repo': 'forge3d',
     'github_version': 'main',
     'conf_py_path': '/docs/',
@@ -159,7 +158,7 @@ texinfo_documents = [
 epub_title = 'forge3d'
 epub_author = 'forge3d contributors'
 epub_publisher = 'forge3d contributors'
-epub_copyright = '2025, forge3d contributors'
+epub_copyright = '2025-2026, forge3d contributors'
 
 # Custom CSS
 def setup(app):

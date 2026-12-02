@@ -14,7 +14,7 @@ const MAX_INSTANCE_VRAM_BYTES: usize = 512 * 1024 * 1024;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct InstanceData {
-    /// Object-to-world transform (column-major 4×4 matrix).
+    /// Object-to-world transform (column-major 4x4 matrix).
     pub transform: [f32; 16],
     /// World-to-object transform for ray transformation.
     pub inv_transform: [f32; 16],
@@ -32,17 +32,14 @@ pub struct InstanceData {
 pub struct TLAS {
     instances: Vec<InstanceData>,
     max_instances: usize,
-    #[allow(dead_code)]
-    device: std::sync::Arc<Device>,
 }
 
 impl TLAS {
     /// Create a new TLAS with the given maximum instance capacity.
-    pub fn new(device: std::sync::Arc<Device>, max_instances: usize) -> Self {
+    pub fn new(_device: std::sync::Arc<Device>, max_instances: usize) -> Self {
         Self {
             instances: Vec::new(),
             max_instances,
-            device,
         }
     }
 

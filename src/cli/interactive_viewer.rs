@@ -15,28 +15,36 @@ fn gi_cli_config_to_commands(cfg: &GiCliConfig) -> Vec<String> {
 /// `examples/interactive_viewer.rs` entrypoint so that existing tests and
 /// docs that rely on the CLI semantics continue to work.
 pub fn run_interactive_viewer_cli() -> Result<(), Box<dyn std::error::Error>> {
+    run_interactive_viewer_cli_with_args(env::args().skip(1).collect())
+}
+
+pub fn run_interactive_viewer_cli_with_args(
+    all_args: Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Collect all CLI arguments (excluding argv[0]) so we can validate
     // GI-related flags using the central schema in src/cli/args.rs.
-    let all_args: Vec<String> = env::args().skip(1).collect();
-
-    let gi_cfg = match GiCliConfig::parse(&all_args) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("[forge3d CLI] error parsing GI flags: {e}");
-            std::process::exit(1);
-        }
-    };
+    let gi_cfg = GiCliConfig::parse(&all_args).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("[forge3d CLI] error parsing GI flags: {e}"),
+        )
+    })?;
 
     // Seed initial commands with GI configuration derived from GiCliConfig.
     let mut cmds: Vec<String> = gi_cli_config_to_commands(&gi_cfg);
+    let mut initial_width = 1280;
+    let mut initial_height = 720;
+    let mut initial_fov = 60.0;
 
-    let mut args = all_args.into_iter();
+    let mut args = all_args.iter().cloned();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--size" => {
                 if let Some(dim) = args.next() {
                     if let Some((w, h)) = dim.split_once('x') {
                         if let (Ok(wi), Ok(hi)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                            initial_width = wi.max(1);
+                            initial_height = hi.max(1);
                             cmds.push(format!(":size {} {}", wi, hi));
                         }
                     }
@@ -44,6 +52,9 @@ pub fn run_interactive_viewer_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--fov" => {
                 if let Some(val) = args.next() {
+                    if let Ok(parsed) = val.parse::<f32>() {
+                        initial_fov = parsed.clamp(1.0, 179.0);
+                    }
                     cmds.push(format!(":fov {}", val));
                 }
             }
@@ -91,6 +102,11 @@ pub fn run_interactive_viewer_cli() -> Result<(), Box<dyn std::error::Error>> {
             "--gltf" => {
                 if let Some(path) = args.next() {
                     cmds.push(format!(":gltf {}", path));
+                }
+            }
+            "--terrain" => {
+                if let Some(path) = args.next() {
+                    cmds.push(format!(":terrain {}", path));
                 }
             }
             "--viz" => {
@@ -189,6 +205,13 @@ pub fn run_interactive_viewer_cli() -> Result<(), Box<dyn std::error::Error>> {
                     cmds.push(format!(":fog-temporal {}", v));
                 }
             }
+            // P0.1/M1: OIT (Order-Independent Transparency)
+            "--oit" => {
+                if let Some(mode) = args.next() {
+                    let m = mode.to_lowercase();
+                    cmds.push(format!(":oit {}", m));
+                }
+            }
             // GI parameter flags are handled via GiCliConfig; skip here.
             "--ssao-radius"
             | "--ssao-intensity"
@@ -227,11 +250,10 @@ pub fn run_interactive_viewer_cli() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Check for IPC mode
-    let all_args_again: Vec<String> = env::args().skip(1).collect();
     let mut ipc_host: Option<String> = None;
     let mut ipc_port: Option<u16> = None;
 
-    let mut args_iter = all_args_again.iter();
+    let mut args_iter = all_args.iter();
     while let Some(arg) = args_iter.next() {
         match arg.as_str() {
             "--ipc-host" => {
@@ -247,11 +269,11 @@ pub fn run_interactive_viewer_cli() -> Result<(), Box<dyn std::error::Error>> {
     // Use a sensible default viewer configuration; size and FOV can be
     // overridden via initial commands derived from the CLI.
     let config = ViewerConfig {
-        width: 1280,
-        height: 720,
+        width: initial_width,
+        height: initial_height,
         title: "forge3d Interactive Viewer Demo".to_string(),
         vsync: true,
-        fov_deg: 60.0,
+        fov_deg: initial_fov,
         znear: 0.1,
         zfar: 1000.0,
         snapshot_width: None,

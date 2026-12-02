@@ -4,22 +4,49 @@
 
 // Foundational modules
 pub mod context;
+pub(crate) mod color_composite;
+#[allow(dead_code)] // Removed once DUPLA Tasks 2-3 wire the arithmetic into GPU paths.
+pub(crate) mod dd;
+#[cfg(test)]
+mod dd_tests;
 pub mod device_caps;
 pub mod error;
 pub mod gpu;
 #[cfg(feature = "extension-module")]
 pub mod session;
 
-pub mod framegraph; // Legacy compatibility layer
+// CENSOR: global degradation sink (fallback/placeholder/absent-capability records)
+pub mod degradation;
+
+// CENSOR: negotiated GPU capability set (replaces Features::empty())
+pub mod capabilities;
+
+// AETHER: spectral precomputed atmospheric transport.
+pub mod atmosphere;
+
+// CENSOR: WGSL shader-hash registry + validation error scopes
+pub mod shader_registry;
+
+// PROBATUM: feature-gated runtime shader-contract observations
+pub(crate) mod shader_contract_runtime;
+
+// TERRA-DETERMINATA: arithmetic + raster canary probes for the deterministic
+// contract (runtime gate at context init and the Python determinism_probe leg).
+pub mod det_probe;
+
+// CENSOR Task 9: RenderCertificate execution report (per-render pass timings)
+pub mod certificate;
+
 pub mod gpu_types;
 pub mod memory_tracker;
 pub mod resource_tracker;
+pub(crate) mod texture_layout;
+pub(crate) mod texture_readback;
 
 // Q3: GPU profiling and timing
 pub mod gpu_timing;
 
 // Q1: Post-processing compute pipeline
-pub mod postfx;
 
 // Q5: Bloom post-processing effect
 pub mod bloom;
@@ -28,10 +55,10 @@ pub mod bloom;
 // staging_rings and fence_tracker are declared below with feature flags
 pub mod compressed_textures; // O3: Compressed texture pipeline
 pub mod feedback_buffer; // O4: GPU feedback buffer for tile visibility
+pub mod provenance; // VERITAS: per-pixel source provenance commitment
 pub mod texture_format; // O3: Texture format registry and detection
 pub mod texture_format_defs; // O3: Texture format definitions
 pub mod tile_cache;
-pub mod virtual_texture; // O4: Virtual texture streaming system // O4: LRU tile cache for virtual textures
 
 // New framegraph implementation
 pub mod framegraph_impl;
@@ -42,6 +69,13 @@ pub mod tonemap;
 // C9: Matrix stack utility
 pub mod matrix_stack;
 
+// P1.2: TAA jitter sequence
+pub mod jitter;
+
+// P1.3: Temporal Anti-Aliasing
+pub mod taa;
+pub(crate) mod temporal_history;
+
 // C10: Hierarchical scene graph
 pub mod scene_graph;
 
@@ -49,6 +83,7 @@ pub mod scene_graph;
 pub mod multi_thread;
 
 // C7: Async compute prepasses
+pub mod anamnesis;
 pub mod async_compute;
 
 // R9: Async and double-buffered readback system (opt-in)
@@ -136,13 +171,11 @@ pub mod text_overlay;
 // Overlay layer for terrain rendering
 #[cfg(feature = "extension-module")]
 pub mod overlay_layer;
+#[cfg(feature = "extension-module")]
+pub(crate) mod raster_recipe;
 
 // D11: 3D Text Mesh (native)
 pub mod text_mesh;
-
-// N4: Render bundles
-pub mod render_bundles;
-pub mod render_bundles_types;
 
 // O1: Staging buffer rings with fence synchronization
 #[cfg(feature = "enable-staging-rings")]
